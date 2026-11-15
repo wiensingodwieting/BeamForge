@@ -1,4 +1,4 @@
-# <img src="ui/icons/beamforge.svg" width="32" height="32" align="center" /> BeamForge
+# <img src="ui/icons/beamforge.svg" width="40" height="40" align="absmiddle" valign="middle" /> BeamForge
 
 A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
