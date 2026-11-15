@@ -1,8 +1,6 @@
 # <img src="ui/icons/beamforge.svg" width="32" height="32" align="center" /> BeamForge
 
-BeamForge is a mod and profile manager for BeamMP servers, written in Rust with [Slint](https://slint.dev).
-
-It manages server mods via symbolic links, allowing you to switch between mod configurations instantly without copying large archive files or duplicating storage.
+A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 <p align="center">
   <img src="screenshots/preview.png" alt="BeamForge UI" width="100%" />
@@ -10,22 +8,18 @@ It manages server mods via symbolic links, allowing you to switch between mod co
 
 ## Features
 
-- **Profile management**: Create, save, and switch between mod configurations (e.g. drift, rally, vanilla).
-- **Symlink deployment**: Applies mods by linking directly into `Resources/Client` instead of copying files.
-- **Vehicle & Map Thumbnails**: Asynchronous background streaming preview pipeline (52×34px) with in-memory caching.
-- **Smart Conflict Detector**: Real-time bilateral conflict detection highlighting colliding internal game files between active mods.
-- **In-App Mod Management**: Reveal archives in native file manager via D-Bus and safely delete mods directly from UI.
-- **Mod indexing & search**: Scans archive metadata to group mods by category (cars, maps, wheels) and instant search.
-- **Interactive Server Console**: Live server logs with real-time command input (`stdin`) directly from the UI.
-- **ServerConfig.toml Editor**: Visual configuration of server parameters (name, description, port, max players/cars, auth key, privacy).
-- **Map Selector with HD Preview**: Browse official vanilla levels and scanned mod maps with instant widescreen previews on hover.
-- **Server controller**: Start, stop, and monitor the BeamMP server process from the UI.
+- **Mod Profiles**: Create, save, and switch mod presets (drift, rally, race, vanilla) in one click.
+- **Car & Map Previews**: Shows preview pictures for vehicles and maps directly in the list, loaded smoothly in the background.
+- **Conflict Detector**: Alerts you if active mods overwrite each other (e.g. duplicate versions of the same car or map) to prevent crashes.
+- **Mod Management**: Instant search, category filters (Cars, Maps, Wheels, Other), one-click delete, and opening mod files in your file manager.
+- **Live Server Console**: Start/stop your BeamMP server and enter console commands directly from the UI.
+- **Visual Config Editor**: Easily edit `ServerConfig.toml` (name, max players, port, auth key) and select maps with visual previews.
 
 ## How it works
 
-1. **Storage**: Your central directory containing all downloaded `.zip` mods.
-2. **Target (`Resources/Client`)**: The directory the BeamMP server serves to clients.
-3. Applying a profile cleans outdated links in the target directory and creates symlinks only for the selected mods.
+1. **Storage**: Central folder with all your downloaded `.zip` mods.
+2. **Server Target**: Folder where the BeamMP server serves mods to players.
+3. Activating a profile instantly enables only your selected mods without manual file copying.
 
 ## Installation & Running
 
