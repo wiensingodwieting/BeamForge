@@ -2,17 +2,18 @@ use slint::{ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::sync::mpsc::Receiver;
 use std::time::UNIX_EPOCH;
 
 mod config;
 mod mods;
 mod filesystem;
 mod profiles;
+mod platform;
+mod server;
 
 use config::{load_server_config_toml, save_server_config_toml, Config};
 use mods::{format_size, normalize_category, parse_mod_zip, ModMeta};
@@ -353,10 +354,8 @@ struct AppState {
     sub_filter: String, // "all", "active", "inactive"
     show_settings: bool,
     show_new_profile_input: bool,
-    server_child: Option<std::process::Child>,
-    server_stdin: Option<std::process::ChildStdin>,
+    server: server::Supervisor,
     server_logs: Vec<String>,
-    log_receiver: Option<Receiver<String>>,
     show_console: bool,
     show_server_config: bool,
     image_cache: HashMap<String, Option<slint::Image>>,
@@ -386,10 +385,8 @@ impl AppState {
             sub_filter: "all".into(),
             show_settings: is_first_run || std::env::args().any(|a| a == "--test-settings"),
             show_new_profile_input: false,
-            server_child: None,
-            server_stdin: None,
+            server: server::Supervisor::default(),
             server_logs: Vec::new(),
-            log_receiver: None,
             show_console: false,
             show_server_config: false,
             image_cache: HashMap::new(),
@@ -692,34 +689,21 @@ impl AppState {
         Ok(())
     }
 
-    fn is_server_running(&mut self) -> bool {
-        if let Some(child) = self.server_child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.server_child = None;
-                }
-                Ok(None) => return true,
-                Err(_) => {
-                    self.server_child = None;
-                }
-            }
-        }
-
-        if let Ok(output) = Command::new("pidof").arg("BeamMP-Server").output() {
-            if output.status.success() && !output.stdout.is_empty() {
-                return true;
-            }
-        }
-        false
+    fn is_server_running(&self) -> bool {
+        self.server.is_active()
     }
 
-    fn stop_server(&mut self) {
-        if let Some(mut child) = self.server_child.take() {
-            let _ = child.kill();
+    fn ensure_server_idle(&self) -> Result<(), String> {
+        self.server.can_start()?;
+        platform::ensure_no_external_server()
+    }
+
+    fn push_server_log(&mut self, line: String) {
+        self.server_logs.push(line);
+        if self.server_logs.len() > 1000 {
+            let excess = self.server_logs.len() - 1000;
+            self.server_logs.drain(0..excess);
         }
-        self.server_stdin = None;
-        let _ = Command::new("pkill").arg("-f").arg("BeamMP-Server").output();
-        self.server_logs.push("--- BeamMP Server stopped ---".into());
     }
 
     fn activate(&self) -> Result<usize, String> {
@@ -893,6 +877,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
     let state = Rc::new(RefCell::new(AppState::new()));
 
+    // Require an explicit Stop before closing a managed server during normal UI use.
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if state.borrow().is_server_running() {
+                show_toast(&ui_weak, "Stop the managed server before closing BeamForge".into(), true);
+                slint::CloseRequestResponse::KeepWindowShown
+            } else {
+                slint::CloseRequestResponse::HideWindow
+            }
+        });
+    }
+
     state.borrow_mut().sync_ui(&ui);
     start_background_preview_extraction(ui.as_weak(), state.clone());
 
@@ -906,21 +904,11 @@ fn main() -> Result<(), slint::PlatformError> {
             std::time::Duration::from_millis(250),
             move || {
                 let mut st = state.borrow_mut();
+                let new_lines = st.server.poll();
                 let running = st.is_server_running();
-                let mut logs_updated = false;
-                let mut new_lines = Vec::new();
-                if let Some(rx) = st.log_receiver.as_ref() {
-                    while let Ok(line) = rx.try_recv() {
-                        new_lines.push(line);
-                    }
-                }
-                if !new_lines.is_empty() {
-                    logs_updated = true;
-                    st.server_logs.extend(new_lines);
-                    if st.server_logs.len() > 1000 {
-                        let excess = st.server_logs.len() - 1000;
-                        st.server_logs.drain(0..excess);
-                    }
+                let logs_updated = !new_lines.is_empty();
+                for line in new_lines {
+                    st.push_server_log(line);
                 }
 
                 if let Some(ui) = ui_weak.upgrade() {
@@ -1185,8 +1173,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_apply_mods(move || {
             let mut st = state.borrow_mut();
-            if st.profile_load_failed || st.is_server_running() {
-                show_toast(&ui_weak, "Select a valid profile and stop the server before applying".into(), true);
+            if st.profile_load_failed {
+                show_toast(&ui_weak, "Select a valid profile before applying".into(), true);
+                return;
+            }
+            if let Err(e) = st.ensure_server_idle() {
+                show_toast(&ui_weak, format!("Cannot apply mods: {e}"), true);
                 return;
             }
             if let Some(ui) = ui_weak.upgrade() {
@@ -1217,86 +1209,35 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_toggle_server(move || {
             let mut st = state.borrow_mut();
-            let running = st.is_server_running();
-
-            if running {
-                st.stop_server();
-                if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_server_running(false);
-                    show_toast(&ui_weak, "BeamMP Server stopped".into(), false);
+            if st.is_server_running() {
+                match st.server.request_stop() {
+                    Ok(()) => show_toast(&ui_weak, "Stop requested; awaiting process exit".into(), false),
+                    Err(e) => show_toast(&ui_weak, e, true),
                 }
-            } else {
-                let bin = PathBuf::from(&st.config.server_bin_path);
-                if !bin.is_file() {
-                    show_toast(&ui_weak, "Error: Server executable / script not found!".into(), true);
-                    return;
+                return;
+            }
+            if let Err(e) = st.ensure_server_idle() {
+                show_toast(&ui_weak, e, true);
+                return;
+            }
+            let cmd = match platform::server_command(Path::new(&st.config.server_bin_path)) {
+                Ok(cmd) => cmd,
+                Err(e) => { show_toast(&ui_weak, e, true); return; }
+            };
+            if let Err(e) = st.activate() {
+                show_toast(&ui_weak, format!("Activation error before launch: {e}"), true);
+                return;
+            }
+            match st.server.start(cmd) {
+                Ok(()) => {
+                    st.push_server_log("--- Managed process launched; network readiness not checked ---".into());
+                    show_toast(&ui_weak, "Process launched; readiness not checked".into(), false);
                 }
-
-                let bin = match bin.canonicalize() {
-                    Ok(bin) => bin,
-                    Err(e) => { show_toast(&ui_weak, format!("Invalid server path: {e}"), true); return; }
-                };
-                if let Err(e) = st.activate() {
-                    show_toast(&ui_weak, format!("Activation error before launch: {e}"), true);
-                    return;
-                }
-                let work_dir = bin.parent().unwrap_or(Path::new("."));
-                let is_sh = bin.extension().and_then(|e| e.to_str()) == Some("sh");
-
-                let mut cmd = if is_sh {
-                    let mut c = Command::new("bash");
-                    c.arg(&bin);
-                    c
-                } else {
-                    Command::new(&bin)
-                };
-                cmd.current_dir(work_dir);
-                cmd.stdin(std::process::Stdio::piped());
-                cmd.stdout(std::process::Stdio::piped());
-                cmd.stderr(std::process::Stdio::piped());
-
-                match cmd.spawn() {
-                    Ok(mut child) => {
-                        let stdin = child.stdin.take();
-                        let stdout = child.stdout.take();
-                        let stderr = child.stderr.take();
-
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        st.log_receiver = Some(rx);
-                        st.server_stdin = stdin;
-                        st.server_child = Some(child);
-
-                        if let Some(out) = stdout {
-                            let tx_out = tx.clone();
-                            std::thread::spawn(move || {
-                                let reader = BufReader::new(out);
-                                for line in reader.lines().flatten() {
-                                    let _ = tx_out.send(line);
-                                }
-                            });
-                        }
-
-                        if let Some(err) = stderr {
-                            let tx_err = tx;
-                            std::thread::spawn(move || {
-                                let reader = BufReader::new(err);
-                                for line in reader.lines().flatten() {
-                                    let _ = tx_err.send(line);
-                                }
-                            });
-                        }
-
-                        st.server_logs.push("--- BeamMP Server started ---".into());
-                        if let Some(ui) = ui_weak.upgrade() {
-                            ui.set_server_running(true);
-                            ui.set_console_text(st.server_logs.join("\n").into());
-                            show_toast(&ui_weak, "BeamMP Server started successfully!".into(), false);
-                        }
-                    }
-                    Err(e) => {
-                        show_toast(&ui_weak, format!("Failed to start server: {}", e), true);
-                    }
-                }
+                Err(e) => show_toast(&ui_weak, e, true),
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_server_running(st.is_server_running());
+                ui.set_console_text(st.server_logs.join("\n").into());
             }
         });
     }
@@ -1336,10 +1277,9 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             let cmd = cmd_str.trim().to_string();
             if cmd.is_empty() { return; }
-            st.server_logs.push(format!("> {}", cmd));
-            if let Some(stdin) = st.server_stdin.as_mut() {
-                let _ = writeln!(stdin, "{}", cmd);
-                let _ = stdin.flush();
+            match st.server.send_command(cmd) {
+                Ok(()) => st.push_server_log("--- Command queued ---".into()),
+                Err(e) => show_toast(&ui_weak, e, true),
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_console_text(st.server_logs.join("\n").into());
@@ -1489,8 +1429,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_confirm_delete_mod(move |name| {
             let mut st = state.borrow_mut();
-            if st.is_server_running() {
-                show_toast(&ui_weak, "Stop the server before deleting mods".into(), true);
+            if let Err(e) = st.ensure_server_idle() {
+                show_toast(&ui_weak, format!("Cannot delete mod: {e}"), true);
                 return;
             }
             let res = st.delete_mod_from_storage(&name);
@@ -1536,6 +1476,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_pick_storage(move || {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 let mut st = state.borrow_mut();
+                if st.is_server_running() {
+                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    return;
+                }
                 st.config.storage_path = folder.to_string_lossy().to_string();
                 st.save_config();
                 st.scan_mods();
@@ -1553,6 +1497,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_pick_target(move || {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 let mut st = state.borrow_mut();
+                if st.is_server_running() {
+                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    return;
+                }
                 st.config.target_path = folder.to_string_lossy().to_string();
                 st.save_config();
                 if let Some(ui) = ui_weak.upgrade() {
@@ -1569,6 +1517,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_pick_server_bin(move || {
             if let Some(file) = rfd::FileDialog::new().pick_file() {
                 let mut st = state.borrow_mut();
+                if st.is_server_running() {
+                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    return;
+                }
                 st.config.server_bin_path = file.to_string_lossy().to_string();
                 st.save_config();
                 if let Some(ui) = ui_weak.upgrade() {
@@ -1578,5 +1530,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.run()
+    let result = ui.run();
+    if let Err(e) = state.borrow_mut().server.shutdown() {
+        eprintln!("Managed server shutdown failed: {e}");
+    }
+    result
 }

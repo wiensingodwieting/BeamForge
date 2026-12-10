@@ -634,7 +634,7 @@ export component AppWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: root.server_running ? "Server Running" : "Server Stopped";
+                                        text: root.server_running ? "Process active" : "No process";
                                         color: root.server_running ? #4ade80 : #9ca3af;
                                         font-size: 12px;
                                         font-weight: 600;
@@ -1255,7 +1255,7 @@ export component AppWindow inherits Window {
                         }
 
                         Text {
-                            text: root.server_running ? "(Online)" : "(Offline)";
+                            text: root.server_running ? "(Active)" : "(Stopped)";
                             color: root.server_running ? #4ade80 : #6b7280;
                             font-size: 12px;
                             vertical-alignment: center;
