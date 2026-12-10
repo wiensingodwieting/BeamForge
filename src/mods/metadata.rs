@@ -1,0 +1,201 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Read;
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(crate) struct ModMeta {
+    pub(crate) filename: String,
+    pub(crate) title: String,
+    pub(crate) category: String,
+    pub(crate) author: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) size_str: String,
+    pub(crate) mtime: u64,
+    #[serde(default)]
+    pub(crate) map_path: String,
+    #[serde(default)]
+    pub(crate) preview_file: String,
+}
+
+fn clean_mod_name(filename: &str) -> String {
+    let mut s = filename.trim_end_matches(".zip");
+    if let Some((prefix, suffix)) = s.rsplit_once('-') {
+        if !prefix.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            s = prefix;
+        }
+    }
+    if s.starts_with('[') {
+        if let Some(pos) = s.find(']') {
+            s = s[pos + 1..].trim();
+        }
+    }
+    s.replace('_', " ").trim().to_string()
+}
+
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    }
+}
+
+pub(crate) fn normalize_category(cat: &str) -> String {
+    match cat {
+        "Авто" | "Cars" | "Car" => "Cars".to_string(),
+        "Карта" | "Maps" | "Map" | "Level" | "Track" => "Maps".to_string(),
+        "Колёса" | "Wheels" | "Wheel" => "Wheels".to_string(),
+        _ => "Other".to_string(),
+    }
+}
+
+pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta {
+    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    let size_str = format_size(size_bytes);
+    let mut title = String::new();
+    let mut author = String::new();
+    let mut category = String::new();
+    let mut map_path = String::new();
+
+    let name_lower = filename.to_lowercase();
+    if name_lower.contains("[wheels]") || name_lower.contains("wheelpack") || name_lower.contains("wheels") {
+        category = "Wheels".into();
+    } else if name_lower.contains("[pack]") {
+        category = "Other".into();
+    }
+
+    if let Ok(file) = fs::File::open(path) {
+        if let Ok(mut archive) = zip::ZipArchive::new(file) {
+            let mut is_level = false;
+            let mut is_vehicle = false;
+
+            for i in 0..archive.len() {
+                if let Ok(file) = archive.by_index(i) {
+                    if let Ok(name) = file.name() {
+                        if name.starts_with("levels/") {
+                            is_level = true;
+                            if map_path.is_empty() {
+                                if name.ends_with("/info.json") && name.matches('/').count() == 2 {
+                                    map_path = format!("/{}", name);
+                                } else {
+                                    let parts: Vec<&str> = name.split('/').collect();
+                                    if parts.len() >= 2 && !parts[1].is_empty() && parts[1] != "info.json" {
+                                        map_path = format!("/levels/{}/info.json", parts[1]);
+                                    }
+                                }
+                            }
+                        }
+                        if name.starts_with("vehicles/") {
+                            is_vehicle = true;
+                        }
+                    }
+                }
+            }
+
+            if is_level {
+                category = "Maps".into();
+            } else if category.is_empty() && is_vehicle {
+                category = "Cars".into();
+            }
+
+            for i in 0..archive.len() {
+                let is_info = {
+                    if let Ok(f) = archive.by_index(i) {
+                        if let Ok(name) = f.name() {
+                            name.ends_with("/info.json") || name == "info.json" || name == "mod_info.json"
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+
+                if is_info {
+                    if let Ok(f) = archive.by_index(i) {
+                        let mut buf = Vec::new();
+                        let mut take = f.take(65536);
+                        if take.read_to_end(&mut buf).is_ok() {
+                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                                if let Some(obj) = val.as_object() {
+                                    if title.is_empty() {
+                                        if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
+                                            title = t.trim().to_string();
+                                        } else if let Some(n) = obj.get("Name").and_then(|v| v.as_str()) {
+                                            let brand = obj.get("Brand").and_then(|v| v.as_str()).unwrap_or("");
+                                            title = format!("{} {}", brand, n).trim().to_string();
+                                        }
+                                    }
+                                    if author.is_empty() {
+                                        if let Some(a) = obj.get("Author").and_then(|v| v.as_str()) {
+                                            author = a.trim().to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            if title.is_empty() {
+                                let text = String::from_utf8_lossy(&buf);
+                                if let Some(pos) = text.find("\"title\"") {
+                                    if let Some(colon) = text[pos..].find(':') {
+                                        let after = &text[pos + colon + 1..];
+                                        if let Some(q1) = after.find('"') {
+                                            if let Some(q2) = after[q1 + 1..].find('"') {
+                                                let t = after[q1 + 1..q1 + 1 + q2].trim();
+                                                if !t.is_empty() && !t.contains('\n') {
+                                                    title = t.to_string();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if category.is_empty() {
+        category = "Other".into();
+    }
+    if title.is_empty() {
+        title = clean_mod_name(&filename);
+    }
+
+    ModMeta {
+        filename,
+        title,
+        category: normalize_category(&category),
+        author,
+        size_bytes,
+        size_str,
+        mtime,
+        map_path,
+        preview_file: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod mod_name_tests {
+    use super::clean_mod_name;
+
+    #[test]
+    fn preserves_unicode_without_hash() {
+        assert_eq!(clean_mod_name("модмашина.zip"), "модмашина");
+        assert_eq!(clean_mod_name("🚗🚙🚕.zip"), "🚗🚙🚕");
+        assert_eq!(clean_mod_name("日本語の車.zip"), "日本語の車");
+    }
+
+    #[test]
+    fn strips_only_valid_hash_suffix() {
+        assert_eq!(clean_mod_name("[Cars] машина_спорт-deadBEEF.zip"), "машина спорт");
+        assert_eq!(clean_mod_name("car-1234567.zip"), "car-1234567");
+        assert_eq!(clean_mod_name("car-1234567g.zip"), "car-1234567g");
+        assert_eq!(clean_mod_name("-deadbeef.zip"), "-deadbeef");
+        assert_eq!(clean_mod_name("car-123456789.zip"), "car-123456789");
+    }
+}
