@@ -27,8 +27,19 @@ fn sandbox_is_unique_and_cleans_up() {
 fn mock_server_process_is_owned_and_reaped() {
     let sandbox = Sandbox::new().unwrap();
     // A fixed script, no user input, no BeamMP executable or global signals.
-    let mut child = Command::new("sh")
-        .args(["-c", "printf 'READY\\n'; exit 0"])
+    #[cfg(unix)]
+    let mut command = {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "printf 'READY\\n'; exit 0"]);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/D", "/C", "echo READY"]);
+        cmd
+    };
+    let mut child = command
         .current_dir(sandbox.root())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -52,7 +63,7 @@ fn mock_server_process_is_owned_and_reaped() {
     let mut output = String::new();
     child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
     assert!(status.success());
-    assert_eq!(output, "READY\n");
+    assert_eq!(output.replace("\r\n", "\n"), "READY\n");
 }
 
 #[test]

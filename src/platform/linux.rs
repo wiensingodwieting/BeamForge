@@ -37,3 +37,54 @@ pub(super) fn ensure_no_external_server() -> Result<(), String> {
     }
     Ok(())
 }
+
+
+pub(super) fn open_path(path: &Path) -> Result<(), String> {
+    let child = Command::new("xdg-open").arg(path).spawn()
+        .map_err(|e| format!("Cannot open path: {e}"))?;
+    super::reap_in_background(child);
+    Ok(())
+}
+
+fn file_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    use std::fmt::Write;
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            uri.push(char::from(byte));
+        } else {
+            let _ = write!(uri, "%{byte:02X}");
+        }
+    }
+    uri
+}
+
+pub(super) fn reveal_file(path: &Path) -> Result<(), String> {
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    // Keep the existing FileManager1 selection behavior, but never wait on the UI thread.
+    std::thread::Builder::new().name("beamforge-reveal".into()).spawn(move || {
+        let uri = format!("['{}']", file_uri(&path));
+        let status = Command::new("gdbus").args([
+            "call", "--session", "--dest=org.freedesktop.FileManager1",
+            "--object-path=/org/freedesktop/FileManager1",
+            "--method=org.freedesktop.FileManager1.ShowItems", "--timeout=3", &uri, "",
+        ]).status();
+        if status.is_ok_and(|s| s.success()) { return; }
+        for manager in ["nautilus", "dolphin"] {
+            if let Ok(child) = Command::new(manager).arg("--select").arg(&path).spawn() {
+                super::reap_in_background(child);
+                return;
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(e) = open_path(parent) { eprintln!("Cannot reveal file: {e}"); }
+        }
+    }).map(|_| ()).map_err(|e| format!("Cannot request file manager: {e}"))
+}
+
+#[cfg(test)]
+#[test]
+fn file_manager_uri_encodes_special_characters() {
+    assert_eq!(file_uri(Path::new("/tmp/a b'[#].zip")), "file:///tmp/a%20b%27%5B%23%5D.zip");
+}

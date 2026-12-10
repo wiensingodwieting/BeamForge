@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
@@ -196,45 +195,6 @@ fn extract_zip_preview(zip_path: &Path, out_base: &Path) -> Option<PathBuf> {
     None
 }
 
-fn reveal_in_file_manager(path: &Path) {
-    if let Ok(canon) = path.canonicalize() {
-        let uri = format!("file://{}", canon.display());
-        // 1. Try DBus FileManager1 ShowItems (standard across desktop environments)
-        let dbus_res = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest=org.freedesktop.FileManager1",
-                "--object-path=/org/freedesktop/FileManager1",
-                "--method=org.freedesktop.FileManager1.ShowItems",
-                &format!("['{}']", uri),
-                "",
-            ])
-            .spawn();
-
-        if let Ok(mut child) = dbus_res {
-            if let Ok(status) = child.wait() {
-                if status.success() {
-                    return;
-                }
-            }
-        }
-
-        // 2. Direct file manager selection commands
-        if Command::new("nautilus").arg("--select").arg(&canon).spawn().is_ok() {
-            return;
-        }
-        if Command::new("dolphin").arg("--select").arg(&canon).spawn().is_ok() {
-            return;
-        }
-
-        // 3. Fallback: open parent folder
-        if let Some(parent) = canon.parent() {
-            let _ = Command::new("xdg-open").arg(parent).spawn();
-        }
-    }
-}
-
 fn start_background_preview_extraction(
     ui_weak: slint::Weak<AppWindow>,
     state: Rc<RefCell<AppState>>,
@@ -344,6 +304,8 @@ fn start_background_preview_extraction(
 
 struct AppState {
     config: Config,
+    map_previews: Option<PathBuf>,
+    map_preview_slots: RefCell<HashMap<PathBuf, usize>>,
     all_mods: Vec<ModMeta>,
     active_mods: HashSet<String>,
     profile_load_failed: bool,
@@ -364,7 +326,7 @@ struct AppState {
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(map_previews: Option<PathBuf>) -> Self {
         let _ = fs::create_dir_all(PROFILES_DIR);
         let config: Config = fs::read_to_string(CONFIG_FILE)
             .ok()
@@ -375,6 +337,8 @@ impl AppState {
 
         let mut state = Self {
             config,
+            map_previews,
+            map_preview_slots: RefCell::new(HashMap::new()),
             all_mods: Vec::new(),
             active_mods: HashSet::new(),
             profile_load_failed: false,
@@ -408,19 +372,18 @@ impl AppState {
     }
 
     fn get_map_items(&self) -> Vec<MapItem> {
-        let preview_dir = PathBuf::from("/tmp/beamforge_maps");
-        let _ = fs::create_dir_all(&preview_dir);
+        let preview_dir = self.map_previews.as_deref();
 
         let mut items = Vec::new();
         let mut added_paths = HashSet::new();
 
         // 1. Vanilla maps
         for (title, path, filename, bytes) in VANILLA_MAPS {
-            let target_file = preview_dir.join(filename);
-            if !target_file.exists() {
-                let _ = fs::write(&target_file, bytes);
-            }
-            let img = slint::Image::load_from_path(&target_file).unwrap_or_default();
+            let img = preview_dir.and_then(|dir| {
+                let target_file = dir.join(filename);
+                if !target_file.exists() && fs::write(&target_file, bytes).is_err() { return None; }
+                slint::Image::load_from_path(&target_file).ok()
+            }).unwrap_or_default();
             items.push(MapItem {
                 title: (*title).into(),
                 path: (*path).into(),
@@ -431,7 +394,7 @@ impl AppState {
         }
 
         // 2. Mod maps
-        let fallback_img_path = preview_dir.join("gridmap_v2.jpg");
+        let fallback_img_path = preview_dir.map(|dir| dir.join("gridmap_v2.jpg"));
         for m in &self.all_mods {
             if m.category == "Maps" {
                 let mut map_path = m.map_path.clone();
@@ -445,29 +408,21 @@ impl AppState {
                     continue;
                 }
 
-                let safe_name = m.filename.replace(|c: char| !c.is_alphanumeric() && c != '.', "_");
-                let out_base = preview_dir.join(&safe_name);
-
-                let jpg_target = out_base.with_extension("jpg");
-                let png_target = out_base.with_extension("png");
-
-                let preview_file = if jpg_target.exists() {
-                    Some(jpg_target)
-                } else if png_target.exists() {
-                    Some(png_target)
-                } else if zip_path.exists() {
-                    extract_zip_preview(&zip_path, &out_base)
-                } else {
-                    None
-                };
-
-                let img = if let Some(ref pf) = preview_file {
-                    slint::Image::load_from_path(pf).unwrap_or_default()
-                } else if fallback_img_path.exists() {
-                    slint::Image::load_from_path(&fallback_img_path).unwrap_or_default()
-                } else {
-                    slint::Image::default()
-                };
+                // Give each archive path its own slot for this application session.
+                // Keep the existing reuse behavior; content-based invalidation is a later step.
+                let preview_file = preview_dir.and_then(|dir| {
+                    let mut slots = self.map_preview_slots.borrow_mut();
+                    let next = slots.len();
+                    let slot = *slots.entry(zip_path.clone()).or_insert(next);
+                    drop(slots);
+                    let base = dir.join(format!("mod-{slot}.preview"));
+                    ["jpg", "png", "webp", "jpeg"].into_iter()
+                        .map(|ext| base.with_extension(ext))
+                        .find(|path| path.is_file())
+                        .or_else(|| zip_path.exists().then(|| extract_zip_preview(&zip_path, &base)).flatten())
+                });
+                let img = preview_file.as_ref().or(fallback_img_path.as_ref())
+                    .and_then(|path| slint::Image::load_from_path(path).ok()).unwrap_or_default();
 
                 items.push(MapItem {
                     title: m.title.clone().into(),
@@ -537,10 +492,13 @@ impl AppState {
 
     fn scan_presets(&mut self) {
         self.presets.clear();
+        if !fs::symlink_metadata(PROFILES_DIR).is_ok_and(|m| platform::files::is_plain_dir(&m)) { return; }
         if let Ok(entries) = fs::read_dir(PROFILES_DIR) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && fs::symlink_metadata(&path).is_ok_and(|m| platform::files::is_plain_file(&m))
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| platform::files::validate_component(n).is_ok()) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let count = fs::read_to_string(&path)
                             .ok()
@@ -633,9 +591,11 @@ impl AppState {
             let safe_name = sanitize_profile_name(name);
             if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
             let dir = Path::new(PROFILES_DIR);
-            if !fs::symlink_metadata(dir).map_err(|e| e.to_string())?.is_dir() { return Err("Profile directory must not be a symlink".into()); }
-            let path = dir.join(format!("{}.json", safe_name));
-            if !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_file() {
+            if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) { return Err("Profile directory must not be a symlink".into()); }
+            let filename = format!("{}.json", safe_name);
+            platform::files::validate_component(&filename)?;
+            let path = dir.join(filename);
+            if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
                 return Err("Profile is not a regular file".into());
             }
             let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -674,11 +634,13 @@ impl AppState {
         let safe_name = sanitize_profile_name(name);
         if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
         let dir = Path::new(PROFILES_DIR);
-        if !fs::symlink_metadata(dir).map_err(|e| e.to_string())?.is_dir() {
+        if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) {
             return Err("Profile directory must not be a symlink".into());
         }
-        let path = dir.join(format!("{}.json", safe_name));
-        if !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_file() {
+        let filename = format!("{}.json", safe_name);
+        platform::files::validate_component(&filename)?;
+        let path = dir.join(filename);
+        if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
             return Err("Profile is not a regular file".into());
         }
         fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -875,7 +837,13 @@ fn show_toast(ui_weak: &slint::Weak<AppWindow>, text: String, is_error: bool) {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    let state = Rc::new(RefCell::new(AppState::new()));
+    // Keep the owner outside AppState, whose legacy preview timer may retain an Rc.
+    let map_previews = platform::files::preview_tempdir()
+        .map_err(|e| eprintln!("Cannot create map preview directory: {e}"))
+        .ok();
+    let state = Rc::new(RefCell::new(AppState::new(
+        map_previews.as_ref().map(|dir| dir.path().to_owned()),
+    )));
 
     // Require an explicit Stop before closing a managed server during normal UI use.
     {
@@ -1378,16 +1346,14 @@ fn main() -> Result<(), slint::PlatformError> {
     // Open ServerConfig.toml in external editor
     {
         let state = state.clone();
+        let ui_weak = ui.as_weak();
         ui.on_open_server_config(move || {
             let st = state.borrow();
             let bin = PathBuf::from(&st.config.server_bin_path);
             let dir = bin.parent().unwrap_or(Path::new("."));
             let cfg = dir.join("ServerConfig.toml");
-            if cfg.exists() {
-                let _ = Command::new("xdg-open").arg(&cfg).spawn();
-            } else {
-                let _ = Command::new("xdg-open").arg(dir).spawn();
-            }
+            let path = if cfg.exists() { cfg.as_path() } else { dir };
+            if let Err(e) = platform::open_path(path) { show_toast(&ui_weak, e, true); }
         });
     }
 
@@ -1397,17 +1363,20 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_open_mod_file(move |mod_name| {
             let name_str = mod_name.as_str();
-            if name_str.contains('/') || name_str.contains('\\') || name_str.contains("..") {
+            if let Err(e) = filesystem::deployment::validate_name(name_str) {
+                show_toast(&ui_weak, e, true);
                 return;
             }
             let st = state.borrow();
             let storage = Path::new(&st.config.storage_path);
             let file = storage.join(name_str);
             if file.exists() {
-                reveal_in_file_manager(&file);
-                show_toast(&ui_weak, format!("Revealed '{}' in file manager", name_str), false);
+                match platform::reveal_file(&file) {
+                    Ok(()) => show_toast(&ui_weak, format!("Requested file manager for '{}'", name_str), false),
+                    Err(e) => show_toast(&ui_weak, e, true),
+                }
             } else if storage.exists() {
-                let _ = Command::new("xdg-open").arg(storage).spawn();
+                if let Err(e) = platform::open_path(storage) { show_toast(&ui_weak, e, true); }
             }
         });
     }

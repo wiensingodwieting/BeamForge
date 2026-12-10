@@ -253,20 +253,34 @@ mod tests {
         assert!(server.request_stop().is_err());
         assert!(server.poll().is_empty());
     }
-    #[cfg(target_os = "linux")]
+    // Reuse the test executable as a native fixture on both platforms.
+    // The normal test run does not sleep or spawn another process here.
+    #[test]
+    fn fixture_child() {
+        if std::env::var_os("BEAMFORGE_TEST_CHILD").is_some_and(|v| v == "1") {
+            thread::sleep(std::time::Duration::from_secs(30));
+        }
+    }
+
     #[test]
     fn stop_only_owned_process() {
+        fn fixture() -> Command {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "server::tests::fixture_child", "--nocapture"])
+                .env("BEAMFORGE_TEST_CHILD", "1");
+            cmd
+        }
         let mut server = Supervisor::default();
-        let mut cmd = Command::new("sleep"); cmd.arg("30");
-        let mut foreign = Command::new("sleep").arg("30").spawn().unwrap();
+        let mut foreign = fixture().stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let result = (|| {
-            server.start(cmd)?;
-            assert!(server.can_start().is_err());
+            server.start(fixture())?;
+            let second_start_refused = server.can_start().is_err();
             server.request_stop()?;
             server.shutdown()?;
-            Ok::<_, String>(foreign.try_wait().map_err(|e| e.to_string())?.is_none())
+            Ok::<_, String>(second_start_refused && foreign.try_wait().map_err(|e| e.to_string())?.is_none())
         })();
-        let _ = foreign.kill(); let _ = foreign.wait();
+        let _ = foreign.kill();
+        let _ = foreign.wait();
         let _ = server.shutdown();
         assert!(result.unwrap());
         assert!(!server.is_active());

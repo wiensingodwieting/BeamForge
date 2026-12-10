@@ -38,3 +38,34 @@ pub(crate) fn ensure_no_external_server() -> Result<(), String> {
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
+
+pub(crate) mod files;
+
+/// Request a desktop application; success means the request was launched.
+pub(crate) fn open_path(path: &Path) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    { linux::open_path(&path) }
+    #[cfg(target_os = "windows")]
+    { windows::open_path(&path) }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    { let _ = path; Err("Desktop integration unsupported on this platform".into()) }
+}
+
+pub(crate) fn reveal_file(path: &Path) -> Result<(), String> {
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    { linux::reveal_file(&path) }
+    #[cfg(target_os = "windows")]
+    { windows::reveal_file(&path) }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    { let _ = path; Err("Desktop integration unsupported on this platform".into()) }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn reap_in_background(mut child: std::process::Child) {
+    // No pipe or wait on the GUI thread. These are desktop helpers, not BeamMP.
+    if let Err(e) = std::thread::Builder::new().name("beamforge-desktop-reaper".into()).spawn(move || { let _ = child.wait(); }) {
+        eprintln!("Cannot start desktop helper reaper: {e}");
+    }
+}

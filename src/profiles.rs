@@ -1,26 +1,27 @@
 //! Profile persistence. A private per-profile staging directory serializes writes.
-use std::fs::{self, OpenOptions};
+use crate::platform::files;
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 pub(crate) fn save(path: &Path, data: &[u8], create_only: bool) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing profile directory")?;
-    if !fs::symlink_metadata(parent).map_err(|e| e.to_string())?.is_dir() {
+    if !files::is_plain_dir(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?) {
         return Err("Profile directory must not be a symlink".into());
     }
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("Invalid profile filename")?;
+    files::validate_component(name)?;
     let stage = parent.join(format!(".{name}.pending"));
-    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| format!("Profile write pending or unavailable: {e}"))?;
+    files::create_private_dir(&stage).map_err(|e| format!("Profile write pending or unavailable: {e}"))?;
     let tmp = stage.join("new");
     let result = (|| -> io::Result<()> {
         match fs::symlink_metadata(path) {
-            Ok(m) if !m.is_file() || create_only => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Profile exists or is not a regular file")),
+            Ok(m) if !files::is_plain_file(&m) || create_only => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Profile exists or is not a regular file")),
             Ok(_) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let mut f = OpenOptions::new().create_new(true).write(true).mode(0o600).open(&tmp)?;
+        let mut f = files::create_private_file(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -49,6 +50,7 @@ mod tests {
         save(&p,b"[2]",false).unwrap();
         assert_eq!(fs::read(&p).unwrap(),b"[2]");
     }
+    #[cfg(target_os = "linux")]
     #[test]
     fn profile_symlink_is_not_followed() {
         let dir=tempfile::tempdir().unwrap();
