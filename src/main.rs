@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -12,6 +11,8 @@ use std::time::UNIX_EPOCH;
 
 mod config;
 mod mods;
+mod filesystem;
+mod profiles;
 
 use config::{load_server_config_toml, save_server_config_toml, Config};
 use mods::{format_size, normalize_category, parse_mod_zip, ModMeta};
@@ -344,6 +345,7 @@ struct AppState {
     config: Config,
     all_mods: Vec<ModMeta>,
     active_mods: HashSet<String>,
+    profile_load_failed: bool,
     presets: Vec<PresetItem>,
     current_preset: String,
     search_query: String,
@@ -376,6 +378,7 @@ impl AppState {
             config,
             all_mods: Vec::new(),
             active_mods: HashSet::new(),
+            profile_load_failed: false,
             presets: Vec::new(),
             current_preset: String::new(),
             search_query: String::new(),
@@ -398,7 +401,9 @@ impl AppState {
 
         if let Some(first) = state.presets.first() {
             let name = first.name.clone();
-            state.load_preset(&name);
+            if let Err(e) = state.load_preset(&name) {
+                eprintln!("Profile load failed: {e}");
+            }
         }
 
         state.recalculate_conflicts();
@@ -626,42 +631,65 @@ impl AppState {
         self.active_conflicts = result;
     }
 
-    fn load_preset(&mut self, name: &str) {
-        let safe_name = sanitize_profile_name(name);
-        if safe_name.is_empty() { return; }
-        self.current_preset = safe_name.clone();
-        let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
-        let mods: Vec<String> = fs::read_to_string(path)
-            .ok()
-            .and_then(|d| serde_json::from_str(&d).ok())
-            .unwrap_or_default();
-        self.active_mods = mods.into_iter().collect();
-        self.recalculate_conflicts();
+    fn load_preset(&mut self, name: &str) -> Result<(), String> {
+        let result = (|| -> Result<Vec<String>, String> {
+            let safe_name = sanitize_profile_name(name);
+            if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+            let dir = Path::new(PROFILES_DIR);
+            if !fs::symlink_metadata(dir).map_err(|e| e.to_string())?.is_dir() { return Err("Profile directory must not be a symlink".into()); }
+            let path = dir.join(format!("{}.json", safe_name));
+            if !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_file() {
+                return Err("Profile is not a regular file".into());
+            }
+            let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let mods: Vec<String> = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+            for name in &mods { filesystem::deployment::validate_name(name)?; }
+            Ok(mods)
+        })();
+        match result {
+            Ok(mods) => {
+                self.current_preset = name.to_string();
+                self.active_mods = mods.into_iter().collect();
+                self.profile_load_failed = false;
+                self.recalculate_conflicts();
+                Ok(())
+            }
+            Err(e) => { self.profile_load_failed = true; Err(e) }
+        }
     }
 
     fn save_preset_by_name(&mut self, name: &str) -> Result<(), String> {
         let safe_name = sanitize_profile_name(name);
-        if safe_name.is_empty() {
-            return Err("Profile name is invalid or empty".into());
+        if self.profile_load_failed || safe_name.is_empty() || safe_name != name {
+            return Err("Select a valid profile first; invalid profile name or state".into());
         }
         let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
         let mut mods_vec: Vec<&String> = self.active_mods.iter().collect();
+        for name in &mods_vec { filesystem::deployment::validate_name(name)?; }
         mods_vec.sort();
         let json = serde_json::to_string_pretty(&mods_vec).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| e.to_string())?;
+        profiles::save(&path, json.as_bytes(), false)?;
         self.scan_presets();
         Ok(())
     }
 
-    fn delete_preset_by_name(&mut self, name: &str) {
+    fn delete_preset_by_name(&mut self, name: &str) -> Result<(), String> {
         let safe_name = sanitize_profile_name(name);
-        if safe_name.is_empty() { return; }
-        let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
-        let _ = fs::remove_file(path);
+        if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+        let dir = Path::new(PROFILES_DIR);
+        if !fs::symlink_metadata(dir).map_err(|e| e.to_string())?.is_dir() {
+            return Err("Profile directory must not be a symlink".into());
+        }
+        let path = dir.join(format!("{}.json", safe_name));
+        if !fs::symlink_metadata(&path).map_err(|e| e.to_string())?.is_file() {
+            return Err("Profile is not a regular file".into());
+        }
+        fs::remove_file(path).map_err(|e| e.to_string())?;
         if self.current_preset == safe_name {
             self.current_preset.clear();
         }
         self.scan_presets();
+        Ok(())
     }
 
     fn is_server_running(&mut self) -> bool {
@@ -695,50 +723,14 @@ impl AppState {
     }
 
     fn activate(&self) -> Result<usize, String> {
-        let storage = Path::new(&self.config.storage_path);
-        let target = Path::new(&self.config.target_path);
-
-        if !storage.is_dir() {
-            return Err(format!("Storage directory not found: {}", self.config.storage_path));
+        if self.profile_load_failed {
+            return Err("Select a valid profile before applying mods".into());
         }
-        if !target.is_dir() {
-            return Err(format!("Target directory not found: {}", self.config.target_path));
-        }
-
-        // Safety: verify storage and target do not collide
-        if let (Ok(s_canon), Ok(t_canon)) = (fs::canonicalize(storage), fs::canonicalize(target)) {
-            if s_canon == t_canon || s_canon.starts_with(&t_canon) {
-                return Err("Target path cannot be the same as or a parent of the Storage directory!".into());
-            }
-        }
-
-        // Clean up outdated symlinks and zip archives in target directory
-        let entries = fs::read_dir(target).map_err(|e| e.to_string())?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_sym = path.is_symlink();
-            let is_zip = path.extension().and_then(|e| e.to_str()) == Some("zip");
-            if is_sym || is_zip {
-                let _ = fs::remove_file(&path);
-            }
-        }
-
-        let mut count = 0;
-        for mod_name in &self.active_mods {
-            if !mod_name.ends_with(".zip") || mod_name.contains('/') || mod_name.contains('\\') || mod_name.contains("..") {
-                continue;
-            }
-            let src = storage.join(mod_name);
-            let dst = target.join(mod_name);
-
-            if src.exists() {
-                let abs_src = fs::canonicalize(&src).map_err(|e| e.to_string())?;
-                symlink(&abs_src, &dst).map_err(|e| format!("Failed to create symlink: {}", e))?;
-                count += 1;
-            }
-        }
-
-        Ok(count)
+        filesystem::deployment::apply(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+            &self.active_mods,
+        )
     }
 
     fn sync_ui(&mut self, ui: &AppWindow) {
@@ -853,21 +845,15 @@ impl AppState {
     }
 
     fn delete_mod_from_storage(&mut self, filename: &str) -> Result<(), String> {
-        let safe_filename = filename.replace("..", "").replace('/', "").replace('\\', "");
-        let storage_file = Path::new(&self.config.storage_path).join(&safe_filename);
-
-        if !storage_file.exists() {
-            return Err("File not found in storage".into());
+        let safe_filename = filename.to_string();
+        if !self.all_mods.iter().any(|m| m.filename == safe_filename) {
+            return Err("Mod is not present in the scanned storage".into());
         }
-
-        // Remove active symlink if present
-        let target_link = Path::new(&self.config.target_path).join(&safe_filename);
-        if target_link.exists() || target_link.is_symlink() {
-            let _ = fs::remove_file(&target_link);
-        }
-
-        // Delete archive from storage disk
-        fs::remove_file(&storage_file).map_err(|e| format!("Delete error: {}", e))?;
+        filesystem::deployment::delete_archive(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+            filename,
+        )?;
 
         // Update in-memory state
         self.all_mods.retain(|m| m.filename != safe_filename);
@@ -955,7 +941,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_select_preset(move |name| {
             let mut st = state.borrow_mut();
-            st.load_preset(&name);
+            if let Err(e) = st.load_preset(&name) {
+                show_toast(&ui_weak, format!("Profile load error: {e}"), true);
+                return;
+            }
             if let Some(ui) = ui_weak.upgrade() {
                 st.sync_ui(&ui);
                 ui.set_status_is_error(false);
@@ -991,7 +980,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_delete_preset_by_name(move |name| {
             let mut st = state.borrow_mut();
-            st.delete_preset_by_name(&name);
+            if let Err(e) = st.delete_preset_by_name(&name) {
+                show_toast(&ui_weak, format!("Delete profile failed: {e}"), true);
+                return;
+            }
             if let Some(ui) = ui_weak.upgrade() {
                 st.sync_ui(&ui);
                 show_toast(&ui_weak, format!("Deleted profile '{}'", name), false);
@@ -1005,10 +997,28 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_create_preset(move |name| {
             let clean_name = sanitize_profile_name(&name);
-            if clean_name.is_empty() { return; }
+            if clean_name.is_empty() {
+                show_toast(&ui_weak, "Invalid profile name".into(), true);
+                return;
+            }
             let mut st = state.borrow_mut();
+            let path = Path::new(PROFILES_DIR).join(format!("{}.json", clean_name));
+            if clean_name.as_str() != name.as_str() || fs::symlink_metadata(&path).is_ok() {
+                show_toast(&ui_weak, "Invalid or existing profile name".into(), true);
+                return;
+            }
+            let mut mods: Vec<&String> = st.active_mods.iter().collect();
+            mods.sort();
+            let result = mods.iter().try_for_each(|name| filesystem::deployment::validate_name(name))
+                .and_then(|_| serde_json::to_vec_pretty(&mods).map_err(|e| e.to_string()))
+                .and_then(|json| profiles::save(&path, &json, true));
+            if let Err(e) = result {
+                show_toast(&ui_weak, format!("Create profile failed: {e}"), true);
+                return;
+            }
+            st.profile_load_failed = false;
+            st.scan_presets();
             st.current_preset = clean_name.clone();
-            let _ = st.save_preset_by_name(&clean_name);
             st.show_new_profile_input = false;
             if let Some(ui) = ui_weak.upgrade() {
                 st.sync_ui(&ui);
@@ -1175,15 +1185,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_apply_mods(move || {
             let mut st = state.borrow_mut();
-            if !st.current_preset.is_empty() {
-                let cur = st.current_preset.clone();
-                let _ = st.save_preset_by_name(&cur);
+            if st.profile_load_failed || st.is_server_running() {
+                show_toast(&ui_weak, "Select a valid profile and stop the server before applying".into(), true);
+                return;
             }
             if let Some(ui) = ui_weak.upgrade() {
                 match st.activate() {
                     Ok(count) => {
+                        if !st.current_preset.is_empty() {
+                            let cur = st.current_preset.clone();
+                            if let Err(e) = st.save_preset_by_name(&cur) {
+                                st.sync_ui(&ui);
+                                show_toast(&ui_weak, format!("Mods applied, but profile save failed: {e}"), true);
+                                return;
+                            }
+                        }
                         st.sync_ui(&ui);
-                        show_toast(&ui_weak, format!("Applied! Created {} symlinks in Resources/Client", count), false);
+                        show_toast(&ui_weak, format!("Applied! {} managed symlinks in Resources/Client", count), false);
                     }
                     Err(e) => {
                         show_toast(&ui_weak, format!("Apply error: {}", e), true);
@@ -1208,17 +1226,20 @@ fn main() -> Result<(), slint::PlatformError> {
                     show_toast(&ui_weak, "BeamMP Server stopped".into(), false);
                 }
             } else {
-                if let Err(e) = st.activate() {
-                    show_toast(&ui_weak, format!("Activation error before launch: {}", e), true);
-                    return;
-                }
-
                 let bin = PathBuf::from(&st.config.server_bin_path);
                 if !bin.is_file() {
                     show_toast(&ui_weak, "Error: Server executable / script not found!".into(), true);
                     return;
                 }
 
+                let bin = match bin.canonicalize() {
+                    Ok(bin) => bin,
+                    Err(e) => { show_toast(&ui_weak, format!("Invalid server path: {e}"), true); return; }
+                };
+                if let Err(e) = st.activate() {
+                    show_toast(&ui_weak, format!("Activation error before launch: {e}"), true);
+                    return;
+                }
                 let work_dir = bin.parent().unwrap_or(Path::new("."));
                 let is_sh = bin.extension().and_then(|e| e.to_str()) == Some("sh");
 
@@ -1468,6 +1489,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_confirm_delete_mod(move |name| {
             let mut st = state.borrow_mut();
+            if st.is_server_running() {
+                show_toast(&ui_weak, "Stop the server before deleting mods".into(), true);
+                return;
+            }
             let res = st.delete_mod_from_storage(&name);
             if let Some(ui) = ui_weak.upgrade() {
                 match res {
