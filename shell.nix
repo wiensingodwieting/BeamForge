@@ -4,6 +4,11 @@ pkgs.mkShell {
   buildInputs = with pkgs; [
     rustc
     cargo
+    clippy
+    rustfmt
+    just
+    cargo-audit
+    cargo-deny
     pkg-config
     fontconfig
     freetype

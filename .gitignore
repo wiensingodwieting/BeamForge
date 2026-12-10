@@ -14,3 +14,7 @@ profiles/*.json
 # Temporary profile updater
 PROFILE_README.md
 update-profile.sh
+
+# Local audit materials (not for publication)
+/patches/
+/TEST-REPORT-*.md
