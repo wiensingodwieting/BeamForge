@@ -1,7 +1,16 @@
 //! Read-only catalog indexing and conflict summaries, independent of Slint.
 use super::{archive, parse_mod_zip, ModMeta};
 use crate::{filesystem::deployment, platform::files};
-use std::{collections::{HashMap, HashSet}, fs, path::Path, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::UNIX_EPOCH};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::UNIX_EPOCH,
+};
 
 const MAX_MODS: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 100_000;
@@ -16,43 +25,87 @@ pub(crate) struct Catalog {
 }
 
 fn cancelled(flag: &AtomicBool) -> Result<(), String> {
-    if flag.load(Ordering::Relaxed) { Err("Cancelled".into()) } else { Ok(()) }
+    if flag.load(Ordering::Relaxed) {
+        Err("Cancelled".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn resource_name(name: &str) -> Option<String> {
     let lower = name.to_lowercase();
-    if name.ends_with('/') || lower.starts_with("__macosx/")
-        || matches!(lower.as_str(), "info.json" | "mod_info.json" | "icon.png" | "preview.png" | "preview.jpg")
-        || lower.ends_with(".txt") || lower.ends_with(".md") {
+    if name.ends_with('/')
+        || lower.starts_with("__macosx/")
+        || matches!(
+            lower.as_str(),
+            "info.json" | "mod_info.json" | "icon.png" | "preview.png" | "preview.jpg"
+        )
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+    {
         None
-    } else { Some(lower) }
+    } else {
+        Some(lower)
+    }
 }
 
 pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, String> {
-    let mut catalog = Catalog { mods: Vec::new(), index: Arc::new(HashMap::new()), rejected: 0 };
-    if storage.as_os_str().is_empty() { return Err("Choose a mod storage directory".into()); }
+    let mut catalog = Catalog {
+        mods: Vec::new(),
+        index: Arc::new(HashMap::new()),
+        rejected: 0,
+    };
+    if storage.as_os_str().is_empty() {
+        return Err("Choose a mod storage directory".into());
+    }
     if !files::is_plain_dir(&fs::symlink_metadata(storage).map_err(|e| e.to_string())?) {
         return Err("Storage must be a regular directory".into());
     }
     let mut index = Index::new();
     let mut bytes = 0usize;
     let mut paths = 0usize;
-    for (number, entry) in fs::read_dir(storage).map_err(|e| e.to_string())?.enumerate() {
+    for (number, entry) in fs::read_dir(storage)
+        .map_err(|e| e.to_string())?
+        .enumerate()
+    {
         cancelled(cancel)?;
-        if number >= MAX_DIRECTORY_ENTRIES { return Err("Storage directory exceeds entry budget".into()); }
+        if number >= MAX_DIRECTORY_ENTRIES {
+            return Err("Storage directory exceeds entry budget".into());
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue; };
-        if !name.ends_with(".zip") { continue; }
-        if deployment::validate_name(name).is_err() { catalog.rejected += 1; continue; }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".zip") {
+            continue;
+        }
+        if deployment::validate_name(name).is_err() {
+            catalog.rejected += 1;
+            continue;
+        }
         let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if !files::is_plain_file(&meta) { catalog.rejected += 1; continue; }
-        if catalog.mods.len() >= MAX_MODS { return Err("Storage exceeds mod count budget".into()); }
+        if !files::is_plain_file(&meta) {
+            catalog.rejected += 1;
+            continue;
+        }
+        if catalog.mods.len() >= MAX_MODS {
+            return Err("Storage exceeds mod count budget".into());
+        }
         let mut zip = match archive::open(&path) {
             Ok(zip) => zip,
-            Err(e) => { eprintln!("Skipping invalid archive {name:?}: {e:?}"); catalog.rejected += 1; continue; }
+            Err(e) => {
+                eprintln!("Skipping invalid archive {name:?}: {e:?}");
+                catalog.rejected += 1;
+                continue;
+            }
         };
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let mut item = parse_mod_zip(&path, mtime, meta.len(), &mut zip)?;
         let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
         let mut resources = Vec::new();
@@ -64,7 +117,10 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
                 paths = paths.saturating_add(1);
                 bytes = bytes.saturating_add(resource.len());
                 if paths > MAX_INDEX_PATHS || bytes > MAX_INDEX_BYTES {
-                    return Err("Conflict index exceeds resource budget; narrow the storage collection".into());
+                    return Err(
+                        "Conflict index exceeds resource budget; narrow the storage collection"
+                            .into(),
+                    );
                 }
                 resources.push(resource);
             }
@@ -72,14 +128,21 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         resources.sort_unstable();
         resources.dedup();
         if files::FileStamp::at(&path).map_err(|e| e.to_string())? != stamp {
-            return Err(format!("Archive changed during scan: {name}; refresh the library"));
+            return Err(format!(
+                "Archive changed during scan: {name}; refresh the library"
+            ));
         }
         item.stamp = Some(stamp);
         index.insert(name.to_owned(), resources);
         catalog.mods.push(item);
     }
     cancelled(cancel)?;
-    catalog.mods.sort_by(|a, b| a.filename.to_lowercase().cmp(&b.filename.to_lowercase()).then_with(|| a.filename.cmp(&b.filename)));
+    catalog.mods.sort_by(|a, b| {
+        a.filename
+            .to_lowercase()
+            .cmp(&b.filename.to_lowercase())
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
     catalog.index = Arc::new(index);
     Ok(catalog)
 }
@@ -89,15 +152,24 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
 fn display_fragment(s: &str) -> String {
     const MAX_CHARS: usize = 160;
     let mut chars = s.chars();
-    let mut text: String = chars.by_ref().take(MAX_CHARS)
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
-    if chars.next().is_some() { text.push('…'); }
+    let mut text: String = chars
+        .by_ref()
+        .take(MAX_CHARS)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect();
+    if chars.next().is_some() {
+        text.push('…');
+    }
     text
 }
 
 const MAX_CONFLICT_EXAMPLES: usize = 6;
 
-pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &AtomicBool) -> Result<HashMap<String, String>, String> {
+pub(crate) fn conflicts(
+    index: &Index,
+    selected: &HashSet<String>,
+    cancel: &AtomicBool,
+) -> Result<HashMap<String, String>, String> {
     // Borrow indexed paths rather than copying their strings. Count distinct shared paths,
     // and store a bounded sample per affected mod, not a quadratic list of pairs.
     let mut owners: HashMap<&str, (&str, Option<&str>, usize)> = HashMap::new();
@@ -110,7 +182,9 @@ pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &Atom
                 cancelled(cancel)?;
                 let owner = owners.entry(path.as_str()).or_insert((*name, None, 0));
                 owner.2 += 1;
-                if owner.0 != *name && owner.1.is_none() { owner.1 = Some(*name); }
+                if owner.0 != *name && owner.1.is_none() {
+                    owner.1 = Some(*name);
+                }
             }
         }
     }
@@ -126,17 +200,35 @@ pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &Atom
                     if n > 1 {
                         count += 1;
                         if examples.len() < MAX_CONFLICT_EXAMPLES {
-                            let other = if first == name { second.unwrap_or(first) } else { first };
-                            let more = if n > 2 { format!(" (+{} other selected archives)", n - 2) } else { String::new() };
-                            examples.push(format!("{}\n  {}{more}", display_fragment(path), display_fragment(other)));
+                            let other = if first == name {
+                                second.unwrap_or(first)
+                            } else {
+                                first
+                            };
+                            let more = if n > 2 {
+                                format!(" (+{} other selected archives)", n - 2)
+                            } else {
+                                String::new()
+                            };
+                            examples.push(format!(
+                                "{}\n  {}{more}",
+                                display_fragment(path),
+                                display_fragment(other)
+                            ));
                         }
                     }
                 }
             }
             if count > 0 {
-                let mut summary = format!("{count} shared resource path(s).\nExamples (path / other archive):\n\n{}", examples.join("\n\n"));
+                let mut summary = format!(
+                    "{count} shared resource path(s).\nExamples (path / other archive):\n\n{}",
+                    examples.join("\n\n")
+                );
                 if count > examples.len() {
-                    summary.push_str(&format!("\n\n{} more shared paths not shown.", count - examples.len()));
+                    summary.push_str(&format!(
+                        "\n\n{} more shared paths not shown.",
+                        count - examples.len()
+                    ));
                 }
                 result.insert(name.to_owned(), summary);
             }
@@ -166,7 +258,11 @@ mod tests {
     #[test]
     fn indexes_valid_archives_and_rejects_invalid() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("good.zip"), archive::fixtures::VALID_PREVIEW).unwrap();
+        fs::write(
+            root.path().join("good.zip"),
+            archive::fixtures::VALID_PREVIEW,
+        )
+        .unwrap();
         fs::write(root.path().join("bad.zip"), b"bad").unwrap();
         let catalog = scan(root.path(), &AtomicBool::new(false)).unwrap();
         assert_eq!(catalog.mods.len(), 1);
@@ -185,12 +281,18 @@ mod tests {
         let result = conflicts(&index, &all, &cancel).unwrap();
         assert_eq!(result.len(), 3);
         assert!(result.values().all(|v| v.starts_with("1 shared")));
-        assert!(conflicts(&index, &HashSet::from(["a".into()]), &cancel).unwrap().is_empty());
+        assert!(conflicts(&index, &HashSet::from(["a".into()]), &cancel)
+            .unwrap()
+            .is_empty());
     }
     #[test]
     fn overlap_examples_are_bounded_and_report_omissions() {
         let paths: Vec<_> = (0..9).map(|n| format!("art/{n}.dds")).collect();
-        let index = Index::from([("a.zip".into(), paths.clone()), ("b.zip".into(), paths.clone()), ("c.zip".into(), paths)]);
+        let index = Index::from([
+            ("a.zip".into(), paths.clone()),
+            ("b.zip".into(), paths.clone()),
+            ("c.zip".into(), paths),
+        ]);
         let selected = HashSet::from(["a.zip".into(), "b.zip".into(), "c.zip".into()]);
         let result = conflicts(&index, &selected, &AtomicBool::new(false)).unwrap();
         let report = &result["a.zip"];
@@ -212,7 +314,11 @@ mod tests {
     #[test]
     fn cancellation_and_missing_storage_fail_explicitly() {
         let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("good.zip"), archive::fixtures::VALID_PREVIEW).unwrap();
+        fs::write(
+            root.path().join("good.zip"),
+            archive::fixtures::VALID_PREVIEW,
+        )
+        .unwrap();
         assert!(scan(root.path(), &AtomicBool::new(true)).is_err());
         assert!(scan(&root.path().join("missing"), &AtomicBool::new(false)).is_err());
         assert!(scan(Path::new(""), &AtomicBool::new(false)).is_err());

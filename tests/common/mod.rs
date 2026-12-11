@@ -9,7 +9,9 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new() -> io::Result<Self> {
-        let root = tempfile::Builder::new().prefix("beamforge-test-").tempdir()?;
+        let root = tempfile::Builder::new()
+            .prefix("beamforge-test-")
+            .tempdir()?;
         for name in ["storage", "target", "profiles"] {
             fs::create_dir(root.path().join(name))?;
         }

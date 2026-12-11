@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
 use super::archive;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -23,7 +23,10 @@ impl ModMeta {
     pub(crate) fn verify_scanned_file(&self, path: &Path) -> Result<(), String> {
         let current = crate::platform::files::FileStamp::at(path).map_err(|e| e.to_string())?;
         if self.stamp.as_ref() != Some(&current) {
-            return Err(format!("Archive changed since scan: {}; refresh before proceeding", self.filename));
+            return Err(format!(
+                "Archive changed since scan: {}; refresh before proceeding",
+                self.filename
+            ));
         }
         Ok(())
     }
@@ -32,7 +35,8 @@ impl ModMeta {
 fn clean_mod_name(filename: &str) -> String {
     let mut s = filename.trim_end_matches(".zip");
     if let Some((prefix, suffix)) = s.rsplit_once('-') {
-        if !prefix.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !prefix.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             s = prefix;
         }
     }
@@ -63,8 +67,17 @@ pub(crate) fn normalize_category(cat: &str) -> String {
     }
 }
 
-pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &mut zip::ZipArchive<std::fs::File>) -> Result<ModMeta, String> {
-    let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+pub(crate) fn parse_mod_zip(
+    path: &Path,
+    mtime: u64,
+    size_bytes: u64,
+    archive: &mut zip::ZipArchive<std::fs::File>,
+) -> Result<ModMeta, String> {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
     let size_str = format_size(size_bytes);
     let mut title = String::new();
     let mut author = String::new();
@@ -72,7 +85,10 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &
     let mut map_path = String::new();
 
     let name_lower = filename.to_lowercase();
-    if name_lower.contains("[wheels]") || name_lower.contains("wheelpack") || name_lower.contains("wheels") {
+    if name_lower.contains("[wheels]")
+        || name_lower.contains("wheelpack")
+        || name_lower.contains("wheels")
+    {
         category = "Wheels".into();
     } else if name_lower.contains("[pack]") {
         category = "Other".into();
@@ -93,7 +109,10 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &
                                     map_path = format!("/{}", name);
                                 } else {
                                     let parts: Vec<&str> = name.split('/').collect();
-                                    if parts.len() >= 2 && !parts[1].is_empty() && parts[1] != "info.json" {
+                                    if parts.len() >= 2
+                                        && !parts[1].is_empty()
+                                        && parts[1] != "info.json"
+                                    {
                                         map_path = format!("/levels/{}/info.json", parts[1]);
                                     }
                                 }
@@ -117,7 +136,9 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &
                 let is_info = {
                     if let Ok(f) = archive.by_index_raw(i) {
                         if let Ok(name) = f.name() {
-                            name.ends_with("/info.json") || name == "info.json" || name == "mod_info.json"
+                            name.ends_with("/info.json")
+                                || name == "info.json"
+                                || name == "mod_info.json"
                         } else {
                             false
                         }
@@ -127,23 +148,33 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &
                 };
 
                 if is_info {
-                    if inspected >= 64 { break; }
+                    if inspected >= 64 {
+                        break;
+                    }
                     inspected += 1;
                     if let Ok(f) = archive.by_index(i) {
-                        if f.size() > archive::MAX_METADATA_BYTES as u64 { continue; }
+                        if f.size() > archive::MAX_METADATA_BYTES as u64 {
+                            continue;
+                        }
                         if let Ok(buf) = archive::read_limited(f, archive::MAX_METADATA_BYTES) {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
                                 if let Some(obj) = val.as_object() {
                                     if title.is_empty() {
                                         if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
                                             title = t.trim().to_string();
-                                        } else if let Some(n) = obj.get("Name").and_then(|v| v.as_str()) {
-                                            let brand = obj.get("Brand").and_then(|v| v.as_str()).unwrap_or("");
+                                        } else if let Some(n) =
+                                            obj.get("Name").and_then(|v| v.as_str())
+                                        {
+                                            let brand = obj
+                                                .get("Brand")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
                                             title = format!("{} {}", brand, n).trim().to_string();
                                         }
                                     }
                                     if author.is_empty() {
-                                        if let Some(a) = obj.get("Author").and_then(|v| v.as_str()) {
+                                        if let Some(a) = obj.get("Author").and_then(|v| v.as_str())
+                                        {
                                             author = a.trim().to_string();
                                         }
                                     }
@@ -209,7 +240,10 @@ mod mod_name_tests {
 
     #[test]
     fn strips_only_valid_hash_suffix() {
-        assert_eq!(clean_mod_name("[Cars] машина_спорт-deadBEEF.zip"), "машина спорт");
+        assert_eq!(
+            clean_mod_name("[Cars] машина_спорт-deadBEEF.zip"),
+            "машина спорт"
+        );
         assert_eq!(clean_mod_name("car-1234567.zip"), "car-1234567");
         assert_eq!(clean_mod_name("car-1234567g.zip"), "car-1234567g");
         assert_eq!(clean_mod_name("-deadbeef.zip"), "-deadbeef");

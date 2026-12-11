@@ -10,7 +10,10 @@ manifest. Indexing and archive validation still read the current archives.
   permissions; reject symlink ancestors and a non-private cache directory.
   Existing permissions are not changed. A cache failure falls back to private
   session previews. Windows and other platforms use session previews only.
-- 256 fixed slots; each slot contains a version tag, original chosen PNG/JPEG
+- 256 fixed slots, two candidate slots per source (the original slot and its
+  opposite half). Prefer existing exact entries and empty slots, otherwise
+  evict the primary valid entry. Existing v1 entries remain readable, and
+  the maximum file count and disk budget are unchanged. Each slot contains a version tag, original chosen PNG/JPEG
   bytes (up to 512 KiB), dimensions and bounded raw RGBA thumbnail (up to
   640x360). The original bytes must match exactly, even if the slot collides.
   Standard Rust hashing is used only to select the slot, not authenticate data.

@@ -1,9 +1,27 @@
 //! Application state and Slint model adapter. Heavy indexing lives in mods::catalog.
-use crate::{config::{self, Config}, filesystem, mods::{self, format_size, ModMeta, catalog::{self, Catalog, Index}}, platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem};
+use crate::{
+    config::{self, Config},
+    filesystem,
+    mods::{
+        self,
+        catalog::{self, Catalog, Index},
+        format_size, ModMeta,
+    },
+    platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem,
+};
 use slint::{ModelRc, VecModel};
-use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, std::ops::Range<usize>) {
+fn page_bounds(
+    total: usize,
+    requested: usize,
+    size: usize,
+) -> (usize, usize, std::ops::Range<usize>) {
     let pages = total.div_ceil(size).max(1);
     let page = requested.min(pages - 1);
     let start = page * size;
@@ -12,14 +30,29 @@ fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, st
 
 // Inspect by the archive's exact identity, never its display title or row number.
 fn inspected_on_page<'a>(rows: &'a [ModItem], name: &str) -> Option<&'a ModItem> {
-    if name.is_empty() { return None; }
+    if name.is_empty() {
+        return None;
+    }
     rows.iter().find(|item| item.name.as_str() == name)
 }
 
-pub(crate) fn matches_filter(m: &ModMeta, selected: &HashSet<String>, query: &str, cat: &str, sub: &str) -> bool {
+pub(crate) fn matches_filter(
+    m: &ModMeta,
+    selected: &HashSet<String>,
+    query: &str,
+    cat: &str,
+    sub: &str,
+) -> bool {
     (cat == "All" || m.category == cat)
-        && (query.is_empty() || [&m.filename, &m.title, &m.category, &m.author].iter().any(|s| s.to_lowercase().contains(query)))
-        && match sub { "active" => selected.contains(&m.filename), "inactive" => !selected.contains(&m.filename), _ => true }
+        && (query.is_empty()
+            || [&m.filename, &m.title, &m.category, &m.author]
+                .iter()
+                .any(|s| s.to_lowercase().contains(query)))
+        && match sub {
+            "active" => selected.contains(&m.filename),
+            "inactive" => !selected.contains(&m.filename),
+            _ => true,
+        }
 }
 
 const CONFIG_FILE: &str = "config.json";
@@ -34,18 +67,78 @@ pub(crate) fn sanitize_profile_name(name: &str) -> String {
 }
 
 const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
-    ("West Coast, USA", "/levels/west_coast_usa/info.json", "west_coast_usa.jpg", include_bytes!("../ui/maps/west_coast_usa.jpg")),
-    ("Gridmap v2", "/levels/gridmap_v2/info.json", "gridmap_v2.jpg", include_bytes!("../ui/maps/gridmap_v2.jpg")),
-    ("Utah, USA", "/levels/utah/info.json", "utah.jpg", include_bytes!("../ui/maps/utah.jpg")),
-    ("East Coast, USA", "/levels/east_coast_usa/info.json", "east_coast_usa.jpg", include_bytes!("../ui/maps/east_coast_usa.jpg")),
-    ("Italy", "/levels/italy/info.json", "italy.jpg", include_bytes!("../ui/maps/italy.jpg")),
-    ("Jungle Rock Island", "/levels/jungle_rock_island/info.json", "jungle_rock_island.jpg", include_bytes!("../ui/maps/jungle_rock_island.jpg")),
-    ("Industrial Site", "/levels/industrial/info.json", "industrial.jpg", include_bytes!("../ui/maps/industrial.jpg")),
-    ("Small Island, USA", "/levels/small_island/info.json", "small_island.jpg", include_bytes!("../ui/maps/small_island.jpg")),
-    ("Johnson Valley", "/levels/johnson_valley/info.json", "johnson_valley.jpg", include_bytes!("../ui/maps/johnson_valley.jpg")),
-    ("Automation Test Track", "/levels/automation_test_track/info.json", "automation_test_track.jpg", include_bytes!("../ui/maps/automation_test_track.jpg")),
-    ("Hirochi Raceway", "/levels/hirochi_raceway/info.json", "hirochi_raceway.jpg", include_bytes!("../ui/maps/hirochi_raceway.jpg")),
-    ("Derby Arena", "/levels/derby/info.json", "derby.jpg", include_bytes!("../ui/maps/derby.jpg")),
+    (
+        "West Coast, USA",
+        "/levels/west_coast_usa/info.json",
+        "west_coast_usa.jpg",
+        include_bytes!("../ui/maps/west_coast_usa.jpg"),
+    ),
+    (
+        "Gridmap v2",
+        "/levels/gridmap_v2/info.json",
+        "gridmap_v2.jpg",
+        include_bytes!("../ui/maps/gridmap_v2.jpg"),
+    ),
+    (
+        "Utah, USA",
+        "/levels/utah/info.json",
+        "utah.jpg",
+        include_bytes!("../ui/maps/utah.jpg"),
+    ),
+    (
+        "East Coast, USA",
+        "/levels/east_coast_usa/info.json",
+        "east_coast_usa.jpg",
+        include_bytes!("../ui/maps/east_coast_usa.jpg"),
+    ),
+    (
+        "Italy",
+        "/levels/italy/info.json",
+        "italy.jpg",
+        include_bytes!("../ui/maps/italy.jpg"),
+    ),
+    (
+        "Jungle Rock Island",
+        "/levels/jungle_rock_island/info.json",
+        "jungle_rock_island.jpg",
+        include_bytes!("../ui/maps/jungle_rock_island.jpg"),
+    ),
+    (
+        "Industrial Site",
+        "/levels/industrial/info.json",
+        "industrial.jpg",
+        include_bytes!("../ui/maps/industrial.jpg"),
+    ),
+    (
+        "Small Island, USA",
+        "/levels/small_island/info.json",
+        "small_island.jpg",
+        include_bytes!("../ui/maps/small_island.jpg"),
+    ),
+    (
+        "Johnson Valley",
+        "/levels/johnson_valley/info.json",
+        "johnson_valley.jpg",
+        include_bytes!("../ui/maps/johnson_valley.jpg"),
+    ),
+    (
+        "Automation Test Track",
+        "/levels/automation_test_track/info.json",
+        "automation_test_track.jpg",
+        include_bytes!("../ui/maps/automation_test_track.jpg"),
+    ),
+    (
+        "Hirochi Raceway",
+        "/levels/hirochi_raceway/info.json",
+        "hirochi_raceway.jpg",
+        include_bytes!("../ui/maps/hirochi_raceway.jpg"),
+    ),
+    (
+        "Derby Arena",
+        "/levels/derby/info.json",
+        "derby.jpg",
+        include_bytes!("../ui/maps/derby.jpg"),
+    ),
 ];
 
 type ConflictJob = (Arc<Index>, HashSet<String>);
@@ -92,10 +185,11 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(map_previews: Option<PathBuf>) -> Self {
         let _ = fs::create_dir_all(PROFILES_DIR);
-        let (config_file, config) = match config::app_config::AppConfigFile::load(Path::new(CONFIG_FILE)) {
-            Ok((file, config)) => (Ok(file), config),
-            Err(error) => (Err(error), Config::default()),
-        };
+        let (config_file, config) =
+            match config::app_config::AppConfigFile::load(Path::new(CONFIG_FILE)) {
+                Ok((file, config)) => (Ok(file), config),
+                Err(error) => (Err(error), Config::default()),
+            };
 
         let is_first_run = config.storage_path.is_empty() || config.target_path.is_empty();
 
@@ -126,8 +220,14 @@ impl AppState {
             server_config_edit: None,
             image_cache: HashMap::new(),
             active_conflicts: HashMap::new(),
-            catalog_worker: worker::Latest::new(|path: PathBuf, cancel| catalog::scan(&path, cancel)),
-            conflict_worker: worker::Latest::new(|(index, selected): (Arc<Index>, HashSet<String>), cancel| catalog::conflicts(&index, &selected, cancel)),
+            catalog_worker: worker::Latest::new(|path: PathBuf, cancel| {
+                catalog::scan(&path, cancel)
+            }),
+            conflict_worker: worker::Latest::new(
+                |(index, selected): (Arc<Index>, HashSet<String>), cancel| {
+                    catalog::conflicts(&index, &selected, cancel)
+                },
+            ),
             index: Arc::new(Index::new()),
             catalog_ready: false,
             conflicts_ready: false,
@@ -151,11 +251,16 @@ impl AppState {
     }
 
     pub(crate) fn saved_grid_view(&self) -> bool {
-        self.preview_cache.as_ref().and_then(mods::PreviewCache::grid_view).unwrap_or(true)
+        self.preview_cache
+            .as_ref()
+            .and_then(mods::PreviewCache::grid_view)
+            .unwrap_or(true)
     }
 
     pub(crate) fn save_grid_view(&self, grid: bool) {
-        if let Some(cache) = &self.preview_cache { cache.save_grid_view(grid); }
+        if let Some(cache) = &self.preview_cache {
+            cache.save_grid_view(grid);
+        }
     }
 
     pub(crate) fn get_map_items(&self) -> Vec<MapItem> {
@@ -166,11 +271,15 @@ impl AppState {
 
         // 1. Vanilla maps
         for (title, path, filename, bytes) in VANILLA_MAPS {
-            let img = preview_dir.and_then(|dir| {
-                let target_file = dir.join(filename);
-                if !target_file.exists() && fs::write(&target_file, bytes).is_err() { return None; }
-                slint::Image::load_from_path(&target_file).ok()
-            }).unwrap_or_default();
+            let img = preview_dir
+                .and_then(|dir| {
+                    let target_file = dir.join(filename);
+                    if !target_file.exists() && fs::write(&target_file, bytes).is_err() {
+                        return None;
+                    }
+                    slint::Image::load_from_path(&target_file).ok()
+                })
+                .unwrap_or_default();
             items.push(MapItem {
                 title: (*title).into(),
                 path: (*path).into(),
@@ -184,8 +293,12 @@ impl AppState {
         for m in &self.all_mods {
             if m.category == "Maps" {
                 let map_path = m.map_path.clone();
-                if map_path.is_empty() || added_paths.contains(&map_path) { continue; }
-                let img = if m.preview_file.is_empty() { slint::Image::default() } else {
+                if map_path.is_empty() || added_paths.contains(&map_path) {
+                    continue;
+                }
+                let img = if m.preview_file.is_empty() {
+                    slint::Image::default()
+                } else {
                     slint::Image::load_from_path(Path::new(&m.preview_file)).unwrap_or_default()
                 };
 
@@ -207,7 +320,10 @@ impl AppState {
     }
 
     pub(crate) fn save_config(&mut self, next: Config) -> Result<(), String> {
-        self.config_file.as_mut().map_err(|e| e.clone())?.save(&next)?;
+        self.config_file
+            .as_mut()
+            .map_err(|e| e.clone())?
+            .save(&next)?;
         self.config = next;
         Ok(())
     }
@@ -233,7 +349,8 @@ impl AppState {
             self.catalog_status = error;
             return;
         }
-        self.catalog_worker.request(PathBuf::from(&self.config.storage_path));
+        self.catalog_worker
+            .request(PathBuf::from(&self.config.storage_path));
     }
 
     pub(crate) fn poll_catalog(&mut self) -> bool {
@@ -242,7 +359,11 @@ impl AppState {
             match result {
                 Ok(catalog) => {
                     self.catalog_ready = true;
-                    self.catalog_status = format!("{} mods · {} rejected", catalog.mods.len(), catalog.rejected);
+                    self.catalog_status = format!(
+                        "{} mods · {} rejected",
+                        catalog.mods.len(),
+                        catalog.rejected
+                    );
                     println!("Found {} valid mods in storage", catalog.mods.len());
                     self.all_mods = catalog.mods;
                     self.index = catalog.index;
@@ -261,7 +382,8 @@ impl AppState {
                 Ok(conflicts) => {
                     self.active_conflicts = conflicts;
                     self.conflicts_ready = true;
-                    self.conflict_status = format!("{} mods with overlaps", self.active_conflicts.len());
+                    self.conflict_status =
+                        format!("{} mods with overlaps", self.active_conflicts.len());
                 }
                 Err(e) => {
                     self.conflicts_ready = false;
@@ -274,12 +396,22 @@ impl AppState {
     }
 
     pub(crate) fn ensure_catalog_ready(&self) -> Result<(), String> {
-        if let Some(error) = self.config_error() { return Err(error.into()); }
-        if self.catalog_ready { Ok(()) } else { Err("Mod catalog is unavailable; finish a successful Refresh first".into()) }
+        if let Some(error) = self.config_error() {
+            return Err(error.into());
+        }
+        if self.catalog_ready {
+            Ok(())
+        } else {
+            Err("Mod catalog is unavailable; finish a successful Refresh first".into())
+        }
     }
 
     fn start_previews(&mut self) {
-        if self.preview_worker.as_ref().is_some_and(|w| !w.is_finished()) {
+        if self
+            .preview_worker
+            .as_ref()
+            .is_some_and(|w| !w.is_finished())
+        {
             self.preview_pending = true;
             return;
         }
@@ -287,10 +419,15 @@ impl AppState {
             let _ = worker.join(); // already finished
         }
         self.preview_pending = false;
-        if self.all_mods.is_empty() { return; }
+        if self.all_mods.is_empty() {
+            return;
+        }
         let dir = match platform::files::preview_tempdir() {
             Ok(dir) => dir,
-            Err(e) => { self.preview_warning = format!("Preview directory unavailable: {e}"); return; }
+            Err(e) => {
+                self.preview_warning = format!("Preview directory unavailable: {e}");
+                return;
+            }
         };
         let dir = std::sync::Arc::new(dir);
         let worker_dir = dir.clone();
@@ -298,29 +435,44 @@ impl AppState {
         let storage = PathBuf::from(&self.config.storage_path);
         let cache = self.preview_cache.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
-        let worker = std::thread::Builder::new().name("beamforge-previews".into()).spawn(move || {
-            let mut written = 0u64;
-            let mut hits = 0usize;
-            let mut generated = 0usize;
-            for (index, filename) in jobs.into_iter().enumerate() {
-                let source = storage.join(&filename);
-                let base = worker_dir.path().join(format!("mod-{index}"));
-                let result = mods::extract_zip_preview(&source, &base, cache.as_ref());
-                let result = if let Some((path, hit)) = result {
-                    if hit { hits += 1; } else { generated += 1; }
-                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
-                    if written.saturating_add(size) > 256 * 1024 * 1024 {
-                        let _ = fs::remove_file(path);
-                        let _ = tx.send((String::new(), "Preview disk budget reached".into()));
+        let worker = std::thread::Builder::new()
+            .name("beamforge-previews".into())
+            .spawn(move || {
+                let mut written = 0u64;
+                let mut hits = 0usize;
+                let mut generated = 0usize;
+                for (index, filename) in jobs.into_iter().enumerate() {
+                    let source = storage.join(&filename);
+                    let base = worker_dir.path().join(format!("mod-{index}"));
+                    let result = mods::extract_zip_preview(&source, &base, cache.as_ref());
+                    let result = if let Some((path, hit)) = result {
+                        if hit {
+                            hits += 1;
+                        } else {
+                            generated += 1;
+                        }
+                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                        if written.saturating_add(size) > 256 * 1024 * 1024 {
+                            let _ = fs::remove_file(path);
+                            let _ = tx.send((String::new(), "Preview disk budget reached".into()));
+                            break;
+                        }
+                        written += size;
+                        path.to_string_lossy().into_owned()
+                    } else {
+                        String::new()
+                    };
+                    if tx.send((filename, result)).is_err() {
                         break;
                     }
-                    written += size;
-                    path.to_string_lossy().into_owned()
-                } else { String::new() };
-                if tx.send((filename, result)).is_err() { break; }
-            }
-            println!("Preview cache: {} hits, {} generated (enabled: {})", hits, generated, cache.is_some());
-        });
+                }
+                println!(
+                    "Preview cache: {} hits, {} generated (enabled: {})",
+                    hits,
+                    generated,
+                    cache.is_some()
+                );
+            });
         match worker {
             Ok(worker) => {
                 self.mod_preview_dir = Some(dir);
@@ -345,30 +497,43 @@ impl AppState {
                         if name.is_empty() {
                             self.preview_warning = path;
                             changed = true;
-                        } else if let Some(m) = self.all_mods.iter_mut().find(|m| m.filename == name) {
+                        } else if let Some(m) =
+                            self.all_mods.iter_mut().find(|m| m.filename == name)
+                        {
                             m.preview_file = path;
                             self.image_cache.remove(&name);
                             changed = true;
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { done = true; break; }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
                 }
             }
         }
-        if done { self.preview_rx = None; }
+        if done {
+            self.preview_rx = None;
+        }
         changed
     }
 
     pub(crate) fn scan_presets(&mut self) {
         self.presets.clear();
-        if !fs::symlink_metadata(PROFILES_DIR).is_ok_and(|m| platform::files::is_plain_dir(&m)) { return; }
+        if !fs::symlink_metadata(PROFILES_DIR).is_ok_and(|m| platform::files::is_plain_dir(&m)) {
+            return;
+        }
         if let Ok(entries) = fs::read_dir(PROFILES_DIR) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("json")
                     && fs::symlink_metadata(&path).is_ok_and(|m| platform::files::is_plain_file(&m))
-                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| platform::files::validate_component(n).is_ok()) {
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| platform::files::validate_component(n).is_ok())
+                {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         let count = profiles::load(&path)
                             .ok()
@@ -391,16 +556,23 @@ impl AppState {
         self.conflicts_ready = false;
         if self.catalog_ready {
             self.conflict_status = "Checking overlaps…".into();
-            self.conflict_worker.request((self.index.clone(), self.active_mods.clone()));
+            self.conflict_worker
+                .request((self.index.clone(), self.active_mods.clone()));
         }
     }
 
     pub(crate) fn load_preset(&mut self, name: &str) -> Result<(), String> {
         let result = (|| -> Result<Vec<String>, String> {
             let safe_name = sanitize_profile_name(name);
-            if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+            if safe_name.is_empty() || safe_name != name {
+                return Err("Invalid profile name".into());
+            }
             let dir = Path::new(PROFILES_DIR);
-            if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) { return Err("Profile directory must not be a symlink".into()); }
+            if !platform::files::is_plain_dir(
+                &fs::symlink_metadata(dir).map_err(|e| e.to_string())?,
+            ) {
+                return Err("Profile directory must not be a symlink".into());
+            }
             let filename = format!("{}.json", safe_name);
             platform::files::validate_component(&filename)?;
             let path = dir.join(filename);
@@ -414,7 +586,10 @@ impl AppState {
                 self.recalculate_conflicts();
                 Ok(())
             }
-            Err(e) => { self.profile_load_failed = true; Err(e) }
+            Err(e) => {
+                self.profile_load_failed = true;
+                Err(e)
+            }
         }
     }
 
@@ -425,7 +600,9 @@ impl AppState {
         }
         let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
         let mut mods_vec: Vec<&String> = self.active_mods.iter().collect();
-        for name in &mods_vec { filesystem::deployment::validate_name(name)?; }
+        for name in &mods_vec {
+            filesystem::deployment::validate_name(name)?;
+        }
         mods_vec.sort();
         let json = serde_json::to_string_pretty(&mods_vec).map_err(|e| e.to_string())?;
         profiles::save(&path, json.as_bytes(), false)?;
@@ -435,7 +612,9 @@ impl AppState {
 
     pub(crate) fn delete_preset_by_name(&mut self, name: &str) -> Result<(), String> {
         let safe_name = sanitize_profile_name(name);
-        if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+        if safe_name.is_empty() || safe_name != name {
+            return Err("Invalid profile name".into());
+        }
         let dir = Path::new(PROFILES_DIR);
         if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) {
             return Err("Profile directory must not be a symlink".into());
@@ -443,7 +622,8 @@ impl AppState {
         let filename = format!("{}.json", safe_name);
         platform::files::validate_component(&filename)?;
         let path = dir.join(filename);
-        if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
+        if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)
+        {
             return Err("Profile is not a regular file".into());
         }
         fs::remove_file(path).map_err(|e| e.to_string())?;
@@ -459,7 +639,10 @@ impl AppState {
     }
 
     pub(crate) fn ensure_server_idle(&self) -> Result<(), String> {
-        self.config_file.as_ref().map_err(|e| e.clone())?.ensure_current()?;
+        self.config_file
+            .as_ref()
+            .map_err(|e| e.clone())?
+            .ensure_current()?;
         self.server.can_start()?;
         platform::ensure_no_external_server()
     }
@@ -474,13 +657,18 @@ impl AppState {
 
     pub(crate) fn activate(&self) -> Result<usize, String> {
         self.ensure_catalog_ready()?;
-        if !self.conflicts_ready { return Err("Wait for successful conflict analysis".into()); }
+        if !self.conflicts_ready {
+            return Err("Wait for successful conflict analysis".into());
+        }
         if self.profile_load_failed {
             return Err("Select a valid profile before applying mods".into());
         }
         for name in &self.active_mods {
             filesystem::deployment::validate_name(name)?;
-            let item = self.all_mods.iter().find(|m| &m.filename == name)
+            let item = self
+                .all_mods
+                .iter()
+                .find(|m| &m.filename == name)
                 .ok_or_else(|| format!("Selected archive is missing or invalid: {name}"))?;
             let path = Path::new(&self.config.storage_path).join(name);
             item.verify_scanned_file(&path)?;
@@ -521,7 +709,11 @@ impl AppState {
         let sub = &self.sub_filter;
 
         let total = self.all_mods.len();
-        let active = self.all_mods.iter().filter(|m| self.active_mods.contains(&m.filename)).count();
+        let active = self
+            .all_mods
+            .iter()
+            .filter(|m| self.active_mods.contains(&m.filename))
+            .count();
         let inactive = total.saturating_sub(active);
 
         let total_active_bytes: u64 = self
@@ -540,14 +732,17 @@ impl AppState {
         ui.set_conflict_count(self.active_conflicts.len() as i32);
 
         const PAGE_SIZE: usize = 64;
-        let visible: Vec<_> = self.all_mods.iter().filter(|m| {
-            matches_filter(m, &self.active_mods, &query, cat, sub)
-        }).collect();
+        let visible: Vec<_> = self
+            .all_mods
+            .iter()
+            .filter(|m| matches_filter(m, &self.active_mods, &query, cat, sub))
+            .collect();
         let (page_index, page_count, range) = page_bounds(visible.len(), self.page, PAGE_SIZE);
         self.page = page_index;
         self.page_count = page_count;
         let page = &visible[range];
-        self.image_cache.retain(|name, _| page.iter().any(|m| &m.filename == name));
+        self.image_cache
+            .retain(|name, _| page.iter().any(|m| &m.filename == name));
         ui.set_has_previous_page(self.page > 0);
         ui.set_has_next_page(self.page + 1 < self.page_count);
         if !self.catalog_ready {
@@ -556,23 +751,35 @@ impl AppState {
             if self.show_server_config {
                 // During a scan all_mods is empty, so only stock maps can be offered.
                 let items = self.get_map_items();
-                let preview = items.iter().find(|item| item.path == ui.get_cfg_map())
-                    .map(|item| item.preview.clone()).unwrap_or_default();
+                let preview = items
+                    .iter()
+                    .find(|item| item.path == ui.get_cfg_map())
+                    .map(|item| item.preview.clone())
+                    .unwrap_or_default();
                 ui.set_map_items(ModelRc::new(VecModel::from(items)));
                 ui.set_preview_map_img(preview);
             }
         }
         ui.set_page_label(format!("Page {} / {}", self.page + 1, self.page_count).into());
-        ui.set_catalog_status(format!("{}  {}  {}", self.catalog_status, self.conflict_status, self.preview_warning).trim().into());
+        ui.set_catalog_status(
+            format!(
+                "{}  {}  {}",
+                self.catalog_status, self.conflict_status, self.preview_warning
+            )
+            .trim()
+            .into(),
+        );
         ui.set_catalog_ready(self.catalog_ready);
         ui.set_conflicts_ready(self.conflicts_ready);
-        let filtered: Vec<ModItem> = page.iter()
+        let filtered: Vec<ModItem> = page
+            .iter()
             .map(|m| {
-                let (has_conflict, conflict_desc) = if let Some(desc) = self.active_conflicts.get(&m.filename) {
-                    (true, desc.clone())
-                } else {
-                    (false, String::new())
-                };
+                let (has_conflict, conflict_desc) =
+                    if let Some(desc) = self.active_conflicts.get(&m.filename) {
+                        (true, desc.clone())
+                    } else {
+                        (false, String::new())
+                    };
 
                 let (has_preview, img) = match self.image_cache.get(&m.filename) {
                     Some(Some(img)) => (true, img.clone()),
@@ -616,7 +823,9 @@ impl AppState {
         let inspected = if self.catalog_ready && ui.get_inspector_open() {
             let previous = ui.get_inspected_mod();
             inspected_on_page(&filtered, previous.name.as_str()).cloned()
-        } else { None };
+        } else {
+            None
+        };
         if let Some(item) = inspected {
             ui.set_inspected_mod(item);
         } else {
@@ -629,13 +838,19 @@ impl AppState {
     pub(crate) fn delete_mod_from_storage(&mut self, filename: &str) -> Result<(), String> {
         self.ensure_catalog_ready()?;
         let safe_filename = filename.to_string();
-        let item = self.all_mods.iter().find(|m| m.filename == safe_filename)
+        let item = self
+            .all_mods
+            .iter()
+            .find(|m| m.filename == safe_filename)
             .ok_or("Mod is not present in the scanned storage")?;
         item.verify_scanned_file(&Path::new(&self.config.storage_path).join(filename))?;
         filesystem::deployment::delete_archive(
             Path::new(&self.config.storage_path),
             Path::new(&self.config.target_path),
             filename,
+            item.stamp
+                .as_ref()
+                .ok_or("Archive identity unavailable; refresh the library")?,
         )?;
 
         // Update in-memory state
@@ -647,7 +862,6 @@ impl AppState {
         Ok(())
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -661,9 +875,22 @@ mod tests {
     }
     #[test]
     fn inspector_tracks_exact_archive_and_latest_snapshot() {
-        let old = ModItem { name: "a.zip".into(), title: "Same title".into(), checked: false, ..Default::default() };
-        let updated = ModItem { checked: true, conflict_desc: "new overlap".into(), ..old.clone() };
-        let other = ModItem { name: "b.zip".into(), title: old.title.clone(), ..Default::default() };
+        let old = ModItem {
+            name: "a.zip".into(),
+            title: "Same title".into(),
+            checked: false,
+            ..Default::default()
+        };
+        let updated = ModItem {
+            checked: true,
+            conflict_desc: "new overlap".into(),
+            ..old.clone()
+        };
+        let other = ModItem {
+            name: "b.zip".into(),
+            title: old.title.clone(),
+            ..Default::default()
+        };
         let page = [other.clone(), updated];
         let inspected = inspected_on_page(&page, old.name.as_str()).unwrap();
         assert!(inspected.checked);
@@ -673,10 +900,17 @@ mod tests {
     }
     #[test]
     fn bulk_and_display_filters_agree_on_selection_and_search() {
-        let item = ModMeta { filename: "мод.zip".into(), title: "Toyota".into(), category: "Cars".into(), ..Default::default() };
+        let item = ModMeta {
+            filename: "мод.zip".into(),
+            title: "Toyota".into(),
+            category: "Cars".into(),
+            ..Default::default()
+        };
         let selected = HashSet::from([item.filename.clone()]);
         assert!(matches_filter(&item, &selected, "toyota", "Cars", "active"));
-        assert!(!matches_filter(&item, &selected, "toyota", "Cars", "inactive"));
+        assert!(!matches_filter(
+            &item, &selected, "toyota", "Cars", "inactive"
+        ));
         assert!(!matches_filter(&item, &selected, "toyota", "Maps", "all"));
     }
 }

@@ -42,8 +42,12 @@ impl Supervisor {
         self.workers.clear();
         let (log_tx, log_rx) = mpsc::sync_channel(LOG_QUEUE);
         let (command_tx, command_rx) = mpsc::sync_channel::<String>(COMMAND_QUEUE);
-        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .spawn().map_err(|e| format!("Cannot launch server: {e}"))?;
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Cannot launch server: {e}"))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
@@ -54,28 +58,42 @@ impl Supervisor {
         self.poll_failed = false;
         let setup = (|| -> io::Result<()> {
             if let Some(out) = stdout {
-                self.workers.push(spawn_reader(out, log_tx.clone(), self.dropped.clone())?);
+                self.workers
+                    .push(spawn_reader(out, log_tx.clone(), self.dropped.clone())?);
             }
             if let Some(err) = stderr {
-                self.workers.push(spawn_reader(err, log_tx.clone(), self.dropped.clone())?);
+                self.workers
+                    .push(spawn_reader(err, log_tx.clone(), self.dropped.clone())?);
             }
             if let Some(mut input) = stdin {
                 let dropped = self.dropped.clone();
-                self.workers.push(thread::Builder::new().name("beamforge-stdin".into()).spawn(move || {
-                    while let Ok(command) = command_rx.recv() {
-                        if let Err(e) = writeln!(input, "{command}").and_then(|_| input.flush()) {
-                            emit(&log_tx, &dropped, format!("--- Command write failed: {e} ---"));
-                            break;
-                        }
-                    }
-                })?);
+                self.workers.push(
+                    thread::Builder::new()
+                        .name("beamforge-stdin".into())
+                        .spawn(move || {
+                            while let Ok(command) = command_rx.recv() {
+                                if let Err(e) =
+                                    writeln!(input, "{command}").and_then(|_| input.flush())
+                                {
+                                    emit(
+                                        &log_tx,
+                                        &dropped,
+                                        format!("--- Command write failed: {e} ---"),
+                                    );
+                                    break;
+                                }
+                            }
+                        })?,
+                );
                 self.commands = Some(command_tx);
             }
             Ok(())
         })();
         if let Err(e) = setup {
             let stop = self.request_stop();
-            return Err(format!("Cannot initialize server I/O: {e}; stop request: {stop:?}"));
+            return Err(format!(
+                "Cannot initialize server I/O: {e}; stop request: {stop:?}"
+            ));
         }
         Ok(())
     }
@@ -99,16 +117,23 @@ impl Supervisor {
     }
 
     pub(crate) fn send_command(&self, command: String) -> Result<(), String> {
-        if command.is_empty() || command.len() > MAX_COMMAND_BYTES || command.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        if command.is_empty()
+            || command.len() > MAX_COMMAND_BYTES
+            || command.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
             return Err("Invalid or oversized server command".into());
         }
         if self.stopping || !self.is_active() {
             return Err("No active managed server accepting commands".into());
         }
-        self.commands.as_ref().ok_or("Server stdin unavailable")?.try_send(command).map_err(|e| match e {
-            TrySendError::Full(_) => "Server command queue full".into(),
-            TrySendError::Disconnected(_) => "Server stdin closed".into(),
-        })
+        self.commands
+            .as_ref()
+            .ok_or("Server stdin unavailable")?
+            .try_send(command)
+            .map_err(|e| match e {
+                TrySendError::Full(_) => "Server command queue full".into(),
+                TrySendError::Disconnected(_) => "Server stdin closed".into(),
+            })
     }
 
     pub(crate) fn poll(&mut self) -> Vec<String> {
@@ -125,7 +150,9 @@ impl Supervisor {
                 Ok(None) => self.poll_failed = false,
                 Err(e) if !self.poll_failed => {
                     self.poll_failed = true;
-                    lines.push(format!("--- Cannot inspect server; retaining ownership: {e} ---"));
+                    lines.push(format!(
+                        "--- Cannot inspect server; retaining ownership: {e} ---"
+                    ));
                 }
                 Err(_) => (),
             }
@@ -140,7 +167,9 @@ impl Supervisor {
         }
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
-            lines.push(format!("--- {dropped} log messages dropped (queue full) ---"));
+            lines.push(format!(
+                "--- {dropped} log messages dropped (queue full) ---"
+            ));
         }
         lines
     }
@@ -151,7 +180,9 @@ impl Supervisor {
         if self.is_active() {
             self.request_stop()?;
             if let Some(child) = self.child.as_mut() {
-                child.wait().map_err(|e| format!("Cannot reap server: {e}"))?;
+                child
+                    .wait()
+                    .map_err(|e| format!("Cannot reap server: {e}"))?;
             }
             self.child = None;
         }
@@ -166,10 +197,16 @@ fn emit(tx: &SyncSender<String>, dropped: &AtomicUsize, line: String) {
     }
 }
 
-fn spawn_reader(reader: impl Read + Send + 'static, tx: SyncSender<String>, dropped: Arc<AtomicUsize>) -> io::Result<JoinHandle<()>> {
-    thread::Builder::new().name("beamforge-log".into()).spawn(move || {
-        read_lines(reader, |line| emit(&tx, &dropped, line));
-    })
+fn spawn_reader(
+    reader: impl Read + Send + 'static,
+    tx: SyncSender<String>,
+    dropped: Arc<AtomicUsize>,
+) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("beamforge-log".into())
+        .spawn(move || {
+            read_lines(reader, |line| emit(&tx, &dropped, line));
+        })
 }
 
 // Bound memory even when a process emits a huge unterminated line. Keep
@@ -181,17 +218,19 @@ fn read_lines(mut reader: impl Read, mut output: impl FnMut(String)) {
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => for &byte in &chunk[..n] {
-                if byte == b'\n' {
-                    output(display_line(&line, truncated));
-                    line.clear();
-                    truncated = false;
-                } else if line.len() < MAX_LINE_BYTES {
-                    line.push(byte);
-                } else {
-                    truncated = true;
+            Ok(n) => {
+                for &byte in &chunk[..n] {
+                    if byte == b'\n' {
+                        output(display_line(&line, truncated));
+                        line.clear();
+                        truncated = false;
+                    } else if line.len() < MAX_LINE_BYTES {
+                        line.push(byte);
+                    } else {
+                        truncated = true;
+                    }
                 }
-            },
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 output(format!("--- Server log read failed: {e} ---"));
@@ -206,7 +245,9 @@ fn read_lines(mut reader: impl Read, mut output: impl FnMut(String)) {
 
 fn display_line(bytes: &[u8], truncated: bool) -> String {
     let mut text = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned();
-    if truncated { text.push_str(" [truncated]"); }
+    if truncated {
+        text.push_str(" [truncated]");
+    }
     text
 }
 
@@ -271,13 +312,19 @@ mod tests {
             cmd
         }
         let mut server = Supervisor::default();
-        let mut foreign = fixture().stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut foreign = fixture()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         let result = (|| {
             server.start(fixture())?;
             let second_start_refused = server.can_start().is_err();
             server.request_stop()?;
             server.shutdown()?;
-            Ok::<_, String>(second_start_refused && foreign.try_wait().map_err(|e| e.to_string())?.is_none())
+            Ok::<_, String>(
+                second_start_refused && foreign.try_wait().map_err(|e| e.to_string())?.is_none(),
+            )
         })();
         let _ = foreign.kill();
         let _ = foreign.wait();

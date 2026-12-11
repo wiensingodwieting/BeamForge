@@ -61,7 +61,12 @@ fn mock_server_process_is_owned_and_reaped() {
         }
     };
     let mut output = String::new();
-    child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
     assert!(status.success());
     assert_eq!(output.replace("\r\n", "\n"), "READY\n");
 }
@@ -80,8 +85,9 @@ fn loopback_http_fixture_transfers_expected_bytes() {
     let mut server = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
-                && Instant::now() < deadline => {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => panic!("loopback accept failed: {err}"),

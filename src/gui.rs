@@ -1,5 +1,9 @@
 //! Slint event wiring and application lifecycle.
-use crate::{app::{AppState, PROFILES_DIR, sanitize_profile_name, matches_filter}, config::{self, load_server_config_toml, save_server_config_toml}, filesystem, platform, profiles, AppWindow};
+use crate::{
+    app::{matches_filter, sanitize_profile_name, AppState, PROFILES_DIR},
+    config::{self, load_server_config_toml, save_server_config_toml},
+    filesystem, platform, profiles, AppWindow,
+};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
@@ -34,7 +38,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.window().on_close_requested(move || {
             if state.borrow().is_server_running() {
-                show_toast(&ui_weak, "Stop the managed server before closing BeamForge".into(), true);
+                show_toast(
+                    &ui_weak,
+                    "Stop the managed server before closing BeamForge".into(),
+                    true,
+                );
                 slint::CloseRequestResponse::KeepWindowShown
             } else {
                 slint::CloseRequestResponse::HideWindow
@@ -73,13 +81,20 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                         st.sync_mods_ui(&ui);
                         if catalog_changed && !st.catalog_ready {
                             show_toast(&ui_weak, st.catalog_status.clone(), true);
-                        } else if catalog_changed && st.conflict_status.starts_with("Conflict analysis unavailable:") {
+                        } else if catalog_changed
+                            && st
+                                .conflict_status
+                                .starts_with("Conflict analysis unavailable:")
+                        {
                             show_toast(&ui_weak, st.conflict_status.clone(), true);
                         }
                         if st.show_server_config {
                             let items = st.get_map_items();
-                            let image = items.iter().find(|item| item.path == ui.get_cfg_map())
-                                .map(|item| item.preview.clone()).unwrap_or_default();
+                            let image = items
+                                .iter()
+                                .find(|item| item.path == ui.get_cfg_map())
+                                .map(|item| item.preview.clone())
+                                .unwrap_or_default();
                             ui.set_preview_map_img(image);
                             ui.set_map_items(ModelRc::new(VecModel::from(items)));
                         }
@@ -124,7 +139,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 match st.save_preset_by_name(&name) {
                     Ok(_) => {
                         st.sync_ui(&ui);
-                        show_toast(&ui_weak, format!("Saved {} mods to profile '{}'", count, name), false);
+                        show_toast(
+                            &ui_weak,
+                            format!("Saved {} mods to profile '{}'", count, name),
+                            false,
+                        );
                     }
                     Err(e) => {
                         show_toast(&ui_weak, format!("Error saving profile: {}", e), true);
@@ -169,7 +188,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             }
             let mut mods: Vec<&String> = st.active_mods.iter().collect();
             mods.sort();
-            let result = mods.iter().try_for_each(|name| filesystem::deployment::validate_name(name))
+            let result = mods
+                .iter()
+                .try_for_each(|name| filesystem::deployment::validate_name(name))
                 .and_then(|_| serde_json::to_vec_pretty(&mods).map_err(|e| e.to_string()))
                 .and_then(|json| profiles::save(&path, &json, true));
             if let Err(e) = result {
@@ -250,8 +271,13 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_toggle_mod(move |name, checked| {
             let mut st = state.borrow_mut();
-            if let Err(e) = st.ensure_catalog_ready() { show_toast(&ui_weak, e, true); return; }
-            if !st.all_mods.iter().any(|m| m.filename == name.as_str()) { return; }
+            if let Err(e) = st.ensure_catalog_ready() {
+                show_toast(&ui_weak, e, true);
+                return;
+            }
+            if !st.all_mods.iter().any(|m| m.filename == name.as_str()) {
+                return;
+            }
             if checked {
                 st.active_mods.insert(name.to_string());
             } else {
@@ -270,15 +296,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_select_all(move || {
             let mut st = state.borrow_mut();
-            if let Err(e) = st.ensure_catalog_ready() { show_toast(&ui_weak, e, true); return; }
+            if let Err(e) = st.ensure_catalog_ready() {
+                show_toast(&ui_weak, e, true);
+                return;
+            }
             let q = st.search_query.to_lowercase();
             let cat = st.category_filter.clone();
             let to_add: Vec<String> = st
                 .all_mods
                 .iter()
-                .filter(|m| {
-                    matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter)
-                })
+                .filter(|m| matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter))
                 .map(|m| m.filename.clone())
                 .collect();
 
@@ -298,15 +325,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_deselect_all(move || {
             let mut st = state.borrow_mut();
-            if let Err(e) = st.ensure_catalog_ready() { show_toast(&ui_weak, e, true); return; }
+            if let Err(e) = st.ensure_catalog_ready() {
+                show_toast(&ui_weak, e, true);
+                return;
+            }
             let q = st.search_query.to_lowercase();
             let cat = st.category_filter.clone();
             let to_remove: Vec<String> = st
                 .all_mods
                 .iter()
-                .filter(|m| {
-                    matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter)
-                })
+                .filter(|m| matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter))
                 .map(|m| m.filename.clone())
                 .collect();
 
@@ -327,7 +355,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         ui.on_previous_page(move || {
             let mut st = state.borrow_mut();
             st.page = st.page.saturating_sub(1);
-            if let Some(ui) = ui_weak.upgrade() { st.sync_mods_ui(&ui); }
+            if let Some(ui) = ui_weak.upgrade() {
+                st.sync_mods_ui(&ui);
+            }
         });
     }
     {
@@ -336,7 +366,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         ui.on_next_page(move || {
             let mut st = state.borrow_mut();
             st.page = (st.page + 1).min(st.page_count.saturating_sub(1));
-            if let Some(ui) = ui_weak.upgrade() { st.sync_mods_ui(&ui); }
+            if let Some(ui) = ui_weak.upgrade() {
+                st.sync_mods_ui(&ui);
+            }
         });
     }
 
@@ -361,7 +393,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         ui.on_apply_mods(move || {
             let mut st = state.borrow_mut();
             if st.profile_load_failed {
-                show_toast(&ui_weak, "Select a valid profile before applying".into(), true);
+                show_toast(
+                    &ui_weak,
+                    "Select a valid profile before applying".into(),
+                    true,
+                );
                 return;
             }
             if let Err(e) = st.ensure_server_idle() {
@@ -375,12 +411,20 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                             let cur = st.current_preset.clone();
                             if let Err(e) = st.save_preset_by_name(&cur) {
                                 st.sync_ui(&ui);
-                                show_toast(&ui_weak, format!("Mods applied, but profile save failed: {e}"), true);
+                                show_toast(
+                                    &ui_weak,
+                                    format!("Mods applied, but profile save failed: {e}"),
+                                    true,
+                                );
                                 return;
                             }
                         }
                         st.sync_ui(&ui);
-                        show_toast(&ui_weak, format!("Applied! {} managed symlinks in Resources/Client", count), false);
+                        show_toast(
+                            &ui_weak,
+                            format!("Applied! {} managed symlinks in Resources/Client", count),
+                            false,
+                        );
                     }
                     Err(e) => {
                         show_toast(&ui_weak, format!("Apply error: {}", e), true);
@@ -398,7 +442,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             if st.is_server_running() {
                 match st.server.request_stop() {
-                    Ok(()) => show_toast(&ui_weak, "Stop requested; awaiting process exit".into(), false),
+                    Ok(()) => show_toast(
+                        &ui_weak,
+                        "Stop requested; awaiting process exit".into(),
+                        false,
+                    ),
                     Err(e) => show_toast(&ui_weak, e, true),
                 }
                 return;
@@ -409,16 +457,29 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             }
             let cmd = match platform::server_command(Path::new(&st.config.server_bin_path)) {
                 Ok(cmd) => cmd,
-                Err(e) => { show_toast(&ui_weak, e, true); return; }
+                Err(e) => {
+                    show_toast(&ui_weak, e, true);
+                    return;
+                }
             };
             if let Err(e) = st.activate() {
-                show_toast(&ui_weak, format!("Activation error before launch: {e}"), true);
+                show_toast(
+                    &ui_weak,
+                    format!("Activation error before launch: {e}"),
+                    true,
+                );
                 return;
             }
             match st.server.start(cmd) {
                 Ok(()) => {
-                    st.push_server_log("--- Managed process launched; network readiness not checked ---".into());
-                    show_toast(&ui_weak, "Process launched; readiness not checked".into(), false);
+                    st.push_server_log(
+                        "--- Managed process launched; network readiness not checked ---".into(),
+                    );
+                    show_toast(
+                        &ui_weak,
+                        "Process launched; readiness not checked".into(),
+                        false,
+                    );
                 }
                 Err(e) => show_toast(&ui_weak, e, true),
             }
@@ -463,7 +524,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         ui.on_send_console_command(move |cmd_str| {
             let mut st = state.borrow_mut();
             let cmd = cmd_str.trim().to_string();
-            if cmd.is_empty() { return; }
+            if cmd.is_empty() {
+                return;
+            }
             match st.server.send_command(cmd) {
                 Ok(()) => st.push_server_log("--- Command queued ---".into()),
                 Err(e) => show_toast(&ui_weak, e, true),
@@ -560,14 +623,25 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 return;
             }
             let data = config::ServerConfigData {
-                name: name.to_string(), description: desc.to_string(), map: map.to_string(),
-                max_players: max_p.to_string(), max_cars: max_c.to_string(), port: port.to_string(),
-                private: priv_srv, auth_key: auth.to_string(),
+                name: name.to_string(),
+                description: desc.to_string(),
+                map: map.to_string(),
+                max_players: max_p.to_string(),
+                max_cars: max_c.to_string(),
+                port: port.to_string(),
+                private: priv_srv,
+                auth_key: auth.to_string(),
             };
-            let result = st.server_config_edit.as_ref().ok_or_else(|| "Reopen the server config editor".to_string())
+            let result = st
+                .server_config_edit
+                .as_ref()
+                .ok_or_else(|| "Reopen the server config editor".to_string())
                 .and_then(|edit| {
-                    let current = config::server_config_path(Path::new(&st.config.server_bin_path))?;
-                    if !edit.is_for(&current) { return Err("Server path changed; reopen the editor".into()); }
+                    let current =
+                        config::server_config_path(Path::new(&st.config.server_bin_path))?;
+                    if !edit.is_for(&current) {
+                        return Err("Server path changed; reopen the editor".into());
+                    }
                     save_server_config_toml(edit, &data)
                 });
             match result {
@@ -577,7 +651,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     }
                     st.show_server_config = false;
                     st.server_config_edit = None;
-                    show_toast(&ui_weak, "ServerConfig.toml saved successfully!".into(), false);
+                    show_toast(
+                        &ui_weak,
+                        "ServerConfig.toml saved successfully!".into(),
+                        false,
+                    );
                 }
                 Err(e) => {
                     show_toast(&ui_weak, format!("Failed to save config: {}", e), true);
@@ -592,15 +670,18 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_open_server_config(move || {
             let st = state.borrow();
-            let result = config::server_config_path(Path::new(&st.config.server_bin_path)).and_then(|cfg| {
-                match fs::symlink_metadata(&cfg) {
+            let result = config::server_config_path(Path::new(&st.config.server_bin_path))
+                .and_then(|cfg| match fs::symlink_metadata(&cfg) {
                     Ok(m) if platform::files::is_plain_file(&m) => platform::open_path(&cfg),
                     Ok(_) => Err("Server config is not a regular file".into()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => platform::open_path(cfg.parent().ok_or("Missing server directory")?),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        platform::open_path(cfg.parent().ok_or("Missing server directory")?)
+                    }
                     Err(_) => Err("Cannot inspect server config".into()),
-                }
-            });
-            if let Err(e) = result { show_toast(&ui_weak, e, true); }
+                });
+            if let Err(e) = result {
+                show_toast(&ui_weak, e, true);
+            }
         });
     }
 
@@ -623,11 +704,17 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let file = storage.join(name_str);
             if fs::symlink_metadata(&file).is_ok_and(|m| platform::files::is_plain_file(&m)) {
                 match platform::reveal_file(&file) {
-                    Ok(()) => show_toast(&ui_weak, format!("Requested file manager for '{}'", name_str), false),
+                    Ok(()) => show_toast(
+                        &ui_weak,
+                        format!("Requested file manager for '{}'", name_str),
+                        false,
+                    ),
                     Err(e) => show_toast(&ui_weak, e, true),
                 }
             } else if storage.exists() {
-                if let Err(e) = platform::open_path(storage) { show_toast(&ui_weak, e, true); }
+                if let Err(e) = platform::open_path(storage) {
+                    show_toast(&ui_weak, e, true);
+                }
             }
         });
     }
@@ -689,7 +776,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 let mut st = state.borrow_mut();
                 if st.is_server_running() {
-                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    show_toast(
+                        &ui_weak,
+                        "Stop the managed server before changing paths".into(),
+                        true,
+                    );
                     return;
                 }
                 let Some(path) = folder.to_str() else {
@@ -718,7 +809,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                 let mut st = state.borrow_mut();
                 if st.is_server_running() {
-                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    show_toast(
+                        &ui_weak,
+                        "Stop the managed server before changing paths".into(),
+                        true,
+                    );
                     return;
                 }
                 let Some(path) = folder.to_str() else {
@@ -746,7 +841,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             if let Some(file) = rfd::FileDialog::new().pick_file() {
                 let mut st = state.borrow_mut();
                 if st.is_server_running() {
-                    show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
+                    show_toast(
+                        &ui_weak,
+                        "Stop the managed server before changing paths".into(),
+                        true,
+                    );
                     return;
                 }
                 let Some(path) = file.to_str() else {
@@ -767,7 +866,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     }
 
     let result = ui.run();
-    if result.is_ok() { state.borrow().save_grid_view(ui.get_grid_view()); }
+    if result.is_ok() {
+        state.borrow().save_grid_view(ui.get_grid_view());
+    }
     if let Err(e) = state.borrow_mut().server.shutdown() {
         eprintln!("Managed server shutdown failed: {e}");
     }

@@ -11,7 +11,13 @@ pub(super) fn server_command(bin: &Path) -> Result<Command, String> {
         cmd.arg(bin);
         Ok(cmd)
     } else {
-        if fs::metadata(bin).map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+        if fs::metadata(bin)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o111
+            == 0
+        {
             return Err("Server file has no executable permission".into());
         }
         Ok(Command::new(bin))
@@ -23,32 +29,44 @@ pub(super) fn ensure_no_external_server() -> Result<(), String> {
     let entries = fs::read_dir("/proc").map_err(|e| format!("Cannot inspect processes: {e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("Cannot inspect processes: {e}"))?;
-        if !entry.file_name().to_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
             continue;
         }
         match fs::read(entry.path().join("comm")) {
             Ok(name) if name.strip_suffix(b"\n").unwrap_or(&name) == b"BeamMP-Server" => {
-                return Err("An external BeamMP-Server process is present; stop it yourself first".into());
+                return Err(
+                    "An external BeamMP-Server process is present; stop it yourself first".into(),
+                );
             }
             Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => (), // process exited during scan
-            Err(e) => return Err(format!("Cannot inspect process {}: {e}", entry.path().display())),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot inspect process {}: {e}",
+                    entry.path().display()
+                ))
+            }
         }
     }
     Ok(())
 }
 
-
 pub(super) fn open_path(path: &Path) -> Result<(), String> {
-    let child = Command::new("xdg-open").arg(path).spawn()
+    let child = Command::new("xdg-open")
+        .arg(path)
+        .spawn()
         .map_err(|e| format!("Cannot open path: {e}"))?;
     super::reap_in_background(child);
     Ok(())
 }
 
 fn file_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     use std::fmt::Write;
+    use std::os::unix::ffi::OsStrExt;
     let mut uri = String::from("file://");
     for &byte in path.as_os_str().as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
@@ -63,28 +81,46 @@ fn file_uri(path: &Path) -> String {
 pub(super) fn reveal_file(path: &Path) -> Result<(), String> {
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     // Keep the existing FileManager1 selection behavior, but never wait on the UI thread.
-    std::thread::Builder::new().name("beamforge-reveal".into()).spawn(move || {
-        let uri = format!("['{}']", file_uri(&path));
-        let status = Command::new("gdbus").args([
-            "call", "--session", "--dest=org.freedesktop.FileManager1",
-            "--object-path=/org/freedesktop/FileManager1",
-            "--method=org.freedesktop.FileManager1.ShowItems", "--timeout=3", &uri, "",
-        ]).status();
-        if status.is_ok_and(|s| s.success()) { return; }
-        for manager in ["nautilus", "dolphin"] {
-            if let Ok(child) = Command::new(manager).arg("--select").arg(&path).spawn() {
-                super::reap_in_background(child);
+    std::thread::Builder::new()
+        .name("beamforge-reveal".into())
+        .spawn(move || {
+            let uri = format!("['{}']", file_uri(&path));
+            let status = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--dest=org.freedesktop.FileManager1",
+                    "--object-path=/org/freedesktop/FileManager1",
+                    "--method=org.freedesktop.FileManager1.ShowItems",
+                    "--timeout=3",
+                    &uri,
+                    "",
+                ])
+                .status();
+            if status.is_ok_and(|s| s.success()) {
                 return;
             }
-        }
-        if let Some(parent) = path.parent() {
-            if let Err(e) = open_path(parent) { eprintln!("Cannot reveal file: {e}"); }
-        }
-    }).map(|_| ()).map_err(|e| format!("Cannot request file manager: {e}"))
+            for manager in ["nautilus", "dolphin"] {
+                if let Ok(child) = Command::new(manager).arg("--select").arg(&path).spawn() {
+                    super::reap_in_background(child);
+                    return;
+                }
+            }
+            if let Some(parent) = path.parent() {
+                if let Err(e) = open_path(parent) {
+                    eprintln!("Cannot reveal file: {e}");
+                }
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("Cannot request file manager: {e}"))
 }
 
 #[cfg(test)]
 #[test]
 fn file_manager_uri_encodes_special_characters() {
-    assert_eq!(file_uri(Path::new("/tmp/a b'[#].zip")), "file:///tmp/a%20b%27%5B%23%5D.zip");
+    assert_eq!(
+        file_uri(Path::new("/tmp/a b'[#].zip")),
+        "file:///tmp/a%20b%27%5B%23%5D.zip"
+    );
 }

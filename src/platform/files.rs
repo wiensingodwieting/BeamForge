@@ -13,15 +13,29 @@ pub(crate) fn validate_component(name: &str) -> Result<(), String> {
 #[cfg(any(target_os = "windows", test))]
 fn validate_windows_component(name: &str) -> Result<(), String> {
     // Device aliases remain reserved even with an extension.
-    let stem = name.split('.').next().unwrap_or_default().trim_end_matches(' ').to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(*prefix).is_some_and(|suffix| {
-                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-            })
-        });
-    if name.is_empty() || name.ends_with([' ', '.']) || device
-        || name.chars().any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(*prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
+    if name.is_empty()
+        || name.ends_with([' ', '.'])
+        || device
+        || name
+            .chars()
+            .any(|c| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
     {
         return Err(format!("Invalid Windows filename: {name:?}"));
     }
@@ -36,7 +50,9 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
         metadata.file_attributes() & 0x400 != 0
     }
     #[cfg(not(target_os = "windows"))]
-    { metadata.file_type().is_symlink() }
+    {
+        metadata.file_type().is_symlink()
+    }
 }
 
 pub(crate) fn is_plain_dir(metadata: &fs::Metadata) -> bool {
@@ -50,8 +66,12 @@ pub(crate) fn is_plain_file(metadata: &fs::Metadata) -> bool {
 /// Open an existing regular file without following a final symlink on Linux.
 /// Parent directories are not pinned; this is not a sandbox.
 pub(crate) fn open_plain_file(path: &Path) -> io::Result<fs::File> {
-    if !is_plain_file(&fs::symlink_metadata(path)?) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    let before = fs::symlink_metadata(path)?;
+    if !is_plain_file(&before) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
     }
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -61,8 +81,19 @@ pub(crate) fn open_plain_file(path: &Path) -> io::Result<fs::File> {
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    if !is_plain_file(&file.metadata()?) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    let opened = file.metadata()?;
+    if !is_plain_file(&opened) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if FileStamp::from_metadata(&before)? != FileStamp::from_metadata(&opened)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file changed while opening",
+        ));
     }
     Ok(file)
 }
@@ -80,7 +111,10 @@ pub(crate) struct FileStamp {
 impl FileStamp {
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
         if !is_plain_file(meta) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
         }
         #[cfg(target_os = "linux")]
         use std::os::unix::fs::MetadataExt;
@@ -141,7 +175,10 @@ mod tests {
         let path = root.path().join("file");
         fs::write(&path, b"old").unwrap();
         let stamp = FileStamp::at(&path).unwrap();
-        assert_eq!(stamp, FileStamp::from_metadata(&open_plain_file(&path).unwrap().metadata().unwrap()).unwrap());
+        assert_eq!(
+            stamp,
+            FileStamp::from_metadata(&open_plain_file(&path).unwrap().metadata().unwrap()).unwrap()
+        );
         let next = root.path().join("new");
         fs::write(&next, b"new").unwrap();
         fs::rename(&next, &path).unwrap();
@@ -162,7 +199,17 @@ mod tests {
 
     #[test]
     fn rejects_windows_devices_and_streams() {
-        for name in ["CON.json", "nul.zip", "COM1.zip", "LPT².zip", "con .zip", "file:stream.zip", "file. ", "file.", "a?b.zip"] {
+        for name in [
+            "CON.json",
+            "nul.zip",
+            "COM1.zip",
+            "LPT².zip",
+            "con .zip",
+            "file:stream.zip",
+            "file. ",
+            "file.",
+            "a?b.zip",
+        ] {
             assert!(validate_windows_component(name).is_err(), "{name:?}");
         }
         for name in ["мод.zip", "COM10.zip", "normal.json", "a..b.zip"] {
@@ -178,7 +225,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(one.path()).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(
+                fs::metadata(one.path()).unwrap().permissions().mode() & 0o077,
+                0
+            );
         }
         let path = one.path().to_owned();
         fs::write(path.join("fixture.jpg"), b"fixture").unwrap();
@@ -192,7 +242,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("existing");
         fs::write(&path, b"keep").unwrap();
-        assert_eq!(create_private_file(&path).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            create_private_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         assert_eq!(fs::read(&path).unwrap(), b"keep");
     }
 
@@ -204,8 +257,13 @@ mod tests {
         let output = std::process::Command::new("cmd.exe")
             .args(["/D", "/C", "mklink /J link real"])
             .current_dir(dir.path())
-            .output().unwrap();
-        assert!(output.status.success(), "junction fixture failed: {:?}", output);
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "junction fixture failed: {:?}",
+            output
+        );
         let link = dir.path().join("link");
         let metadata = fs::symlink_metadata(&link).unwrap();
         let rejected = !is_plain_dir(&metadata);
@@ -213,5 +271,4 @@ mod tests {
         assert!(rejected);
         assert!(dir.path().join("real").is_dir());
     }
-
 }

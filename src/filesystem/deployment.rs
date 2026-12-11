@@ -23,7 +23,12 @@ mod disabled {
         Err("Mod deployment is not enabled on this platform".into())
     }
 
-    pub(crate) fn delete_archive(_: &Path, _: &Path, _: &str) -> Result<(), String> {
+    pub(crate) fn delete_archive(
+        _: &Path,
+        _: &Path,
+        _: &str,
+        _: &crate::platform::files::FileStamp,
+    ) -> Result<(), String> {
         Err("Mod deletion is not enabled on this platform".into())
     }
 
@@ -38,9 +43,13 @@ mod disabled {
         std::fs::write(storage.join("mod.zip"), b"source").unwrap();
         std::fs::write(target.join("manual.zip"), b"foreign").unwrap();
         assert!(apply(&storage, &target, &HashSet::from(["mod.zip".into()])).is_err());
-        assert!(delete_archive(&storage, &target, "mod.zip").is_err());
+        let stamp = crate::platform::files::FileStamp::at(&storage.join("mod.zip")).unwrap();
+        assert!(delete_archive(&storage, &target, "mod.zip", &stamp).is_err());
         assert_eq!(std::fs::read(storage.join("mod.zip")).unwrap(), b"source");
-        assert_eq!(std::fs::read(target.join("manual.zip")).unwrap(), b"foreign");
+        assert_eq!(
+            std::fs::read(target.join("manual.zip")).unwrap(),
+            b"foreign"
+        );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
     }
 }

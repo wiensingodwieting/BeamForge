@@ -11,8 +11,12 @@ const MAX_NAMES_TOTAL: usize = 32 * 1024 * 1024;
 
 fn safe_entry_name(name: &str) -> bool {
     let name = name.strip_suffix('/').unwrap_or(name);
-    !name.is_empty() && name.len() <= MAX_NAME_BYTES && !name.contains(['\\', '\0', ':'])
-        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && !name.contains(['\\', '\0', ':'])
+        && name
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
@@ -26,26 +30,38 @@ pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
         return Err("Archive exceeds 16 GiB".into());
     }
     if files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?
-        != files::FileStamp::from_metadata(&opened).map_err(|e| e.to_string())? {
+        != files::FileStamp::from_metadata(&opened).map_err(|e| e.to_string())?
+    {
         return Err("Archive changed while opening; refresh the library".into());
     }
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    if archive.len() > MAX_ENTRIES { return Err("Archive has too many entries".into()); }
+    if archive.len() > MAX_ENTRIES {
+        return Err("Archive has too many entries".into());
+    }
     let mut total = 0usize;
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?;
-        if !safe_entry_name(&name) { return Err("Unsafe or oversized ZIP entry name".into()); }
+        if !safe_entry_name(&name) {
+            return Err("Unsafe or oversized ZIP entry name".into());
+        }
         total = total.saturating_add(name.len());
-        if total > MAX_NAMES_TOTAL { return Err("Archive entry names exceed budget".into()); }
+        if total > MAX_NAMES_TOTAL {
+            return Err("Archive entry names exceed budget".into());
+        }
     }
     Ok(archive)
 }
 
 pub(crate) fn read_limited(reader: impl Read, max: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
-    reader.take(max as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    if buf.len() > max { return Err("ZIP entry exceeds read budget".into()); }
+    reader
+        .take(max as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max {
+        return Err("ZIP entry exceeds read budget".into());
+    }
     Ok(buf)
 }
 
@@ -54,14 +70,25 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_path_traversal_and_absolute_names() {
-        for name in ["../outside", "/absolute", "C:/file", "a/../b", "a\\b", "a//b", "a/./b", ""] { assert!(!safe_entry_name(name), "{name}"); }
+        for name in [
+            "../outside",
+            "/absolute",
+            "C:/file",
+            "a/../b",
+            "a\\b",
+            "a//b",
+            "a/./b",
+            "",
+        ] {
+            assert!(!safe_entry_name(name), "{name}");
+        }
         assert!(safe_entry_name("vehicles/машина/info.json"));
         assert!(safe_entry_name("levels/akagi/"));
     }
     #[test]
     fn bounded_reader_rejects_instead_of_truncating() {
-        assert_eq!(read_limited(&b"abc"[..],3).unwrap(),b"abc");
-        assert!(read_limited(&b"abcd"[..],3).is_err());
+        assert_eq!(read_limited(&b"abc"[..], 3).unwrap(), b"abc");
+        assert!(read_limited(&b"abcd"[..], 3).is_err());
     }
     #[test]
     fn real_zip_entry_with_traversal_is_rejected() {
@@ -73,49 +100,49 @@ mod tests {
     }
     #[test]
     fn invalid_zip_is_rejected() {
-        let root=tempfile::tempdir().unwrap(); let path=root.path().join("bad.zip");
-        fs::write(&path,b"not a zip").unwrap(); assert!(open(&path).is_err());
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("bad.zip");
+        fs::write(&path, b"not a zip").unwrap();
+        assert!(open(&path).is_err());
     }
 }
 
 #[cfg(test)]
 pub(crate) mod fixtures {
     pub(crate) const VALID_PREVIEW: &[u8] = &[
-        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 225, 86, 46, 119, 130, 0,
-        0, 0, 69, 8, 0, 0, 25, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100,
-        101, 109, 111, 47, 100, 101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 235, 12, 240, 115, 231,
-        229, 146, 226, 98, 96, 96, 224, 245, 244, 112, 9, 98, 96, 96, 86, 96, 96, 96, 60, 196,
-        193, 4, 20, 153, 193, 104, 53, 159, 129, 129, 131, 199, 211, 197, 49, 164, 98, 206, 219, 107,
-        142, 188, 7, 20, 24, 14, 56, 56, 112, 204, 10, 104, 250, 255, 220, 199, 68, 49, 242, 157,
-        200, 151, 155, 59, 207, 203, 50, 48, 148, 92, 123, 205, 192, 208, 176, 223, 48, 130, 129, 193,
-        176, 153, 149, 65, 192, 120, 148, 49, 202, 24, 101, 140, 50, 70, 25, 163, 140, 81, 198, 112,
-        97, 252, 102, 184, 247, 143, 37, 129, 115, 159, 119, 33, 176, 121, 192, 224, 233, 234, 231, 178,
-        206, 41, 161, 9, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 198, 149, 138,
-        93, 225, 86, 46, 119, 130, 0, 0, 0, 69, 8, 0, 0, 25, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47,
-        100, 101, 109, 111, 47, 100, 101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 80, 75, 5, 6,
-        0, 0, 0, 0, 1, 0, 1, 0, 71, 0, 0, 0, 185, 0, 0, 0, 0, 0,
+        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 225, 86, 46, 119, 130, 0, 0, 0, 69, 8,
+        0, 0, 25, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100, 101, 109, 111, 47, 100,
+        101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 235, 12, 240, 115, 231, 229, 146, 226, 98,
+        96, 96, 224, 245, 244, 112, 9, 98, 96, 96, 86, 96, 96, 96, 60, 196, 193, 4, 20, 153, 193,
+        104, 53, 159, 129, 129, 131, 199, 211, 197, 49, 164, 98, 206, 219, 107, 142, 188, 7, 20,
+        24, 14, 56, 56, 112, 204, 10, 104, 250, 255, 220, 199, 68, 49, 242, 157, 200, 151, 155, 59,
+        207, 203, 50, 48, 148, 92, 123, 205, 192, 208, 176, 223, 48, 130, 129, 193, 176, 153, 149,
+        65, 192, 120, 148, 49, 202, 24, 101, 140, 50, 70, 25, 163, 140, 81, 198, 112, 97, 252, 102,
+        184, 247, 143, 37, 129, 115, 159, 119, 33, 176, 121, 192, 224, 233, 234, 231, 178, 206, 41,
+        161, 9, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 225, 86, 46, 119,
+        130, 0, 0, 0, 69, 8, 0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 118,
+        101, 104, 105, 99, 108, 101, 115, 47, 100, 101, 109, 111, 47, 100, 101, 102, 97, 117, 108,
+        116, 46, 112, 110, 103, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 71, 0, 0, 0, 185, 0, 0, 0, 0,
+        0,
     ];
     pub(crate) const LARGE_PREVIEW: &[u8] = &[
-        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 139, 108, 113, 41, 61, 0,
-        0, 0, 66, 0, 0, 0, 25, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100,
-        101, 109, 111, 47, 100, 101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 235, 12, 240, 115, 231,
-        229, 146, 226, 98, 96, 96, 224, 245, 244, 112, 9, 98, 96, 56, 28, 0, 194, 28, 76, 64,
-        145, 35, 103, 87, 205, 5, 82, 156, 158, 46, 142, 33, 21, 115, 146, 129, 76, 70, 6, 198,
-        184, 255, 181, 63, 129, 44, 6, 79, 87, 63, 151, 117, 78, 9, 77, 0, 80, 75, 1, 2,
-        20, 3, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 139, 108, 113, 41, 61, 0, 0, 0,
-        66, 0, 0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0,
-        0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100, 101, 109, 111, 47, 100, 101, 102, 97,
-        117, 108, 116, 46, 112, 110, 103, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1, 0, 71,
-        0, 0, 0, 116, 0, 0, 0, 0, 0,
+        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 139, 108, 113, 41, 61, 0, 0, 0, 66, 0,
+        0, 0, 25, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100, 101, 109, 111, 47, 100,
+        101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 235, 12, 240, 115, 231, 229, 146, 226, 98,
+        96, 96, 224, 245, 244, 112, 9, 98, 96, 56, 28, 0, 194, 28, 76, 64, 145, 35, 103, 87, 205,
+        5, 82, 156, 158, 46, 142, 33, 21, 115, 146, 129, 76, 70, 6, 198, 184, 255, 181, 63, 129,
+        44, 6, 79, 87, 63, 151, 117, 78, 9, 77, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 198,
+        149, 138, 93, 139, 108, 113, 41, 61, 0, 0, 0, 66, 0, 0, 0, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 128, 1, 0, 0, 0, 0, 118, 101, 104, 105, 99, 108, 101, 115, 47, 100, 101, 109, 111,
+        47, 100, 101, 102, 97, 117, 108, 116, 46, 112, 110, 103, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0, 1,
+        0, 71, 0, 0, 0, 116, 0, 0, 0, 0, 0,
     ];
     pub(crate) const TRAVERSAL: &[u8] = &[
-        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 238, 64, 229, 5, 9, 0,
-        0, 0, 7, 0, 0, 0, 13, 0, 0, 0, 46, 46, 47, 101, 115, 99, 97, 112, 101, 46,
-        116, 120, 116, 75, 203, 172, 40, 41, 45, 74, 5, 0, 80, 75, 1, 2, 20, 3, 20, 0,
-        0, 0, 8, 0, 198, 149, 138, 93, 238, 64, 229, 5, 9, 0, 0, 0, 7, 0, 0, 0,
-        13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0, 46, 46,
-        47, 101, 115, 99, 97, 112, 101, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1,
-        0, 1, 0, 59, 0, 0, 0, 52, 0, 0, 0, 0, 0,
+        80, 75, 3, 4, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 238, 64, 229, 5, 9, 0, 0, 0, 7, 0, 0,
+        0, 13, 0, 0, 0, 46, 46, 47, 101, 115, 99, 97, 112, 101, 46, 116, 120, 116, 75, 203, 172,
+        40, 41, 45, 74, 5, 0, 80, 75, 1, 2, 20, 3, 20, 0, 0, 0, 8, 0, 198, 149, 138, 93, 238, 64,
+        229, 5, 9, 0, 0, 0, 7, 0, 0, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 0, 0, 0, 0,
+        46, 46, 47, 101, 115, 99, 97, 112, 101, 46, 116, 120, 116, 80, 75, 5, 6, 0, 0, 0, 0, 1, 0,
+        1, 0, 59, 0, 0, 0, 52, 0, 0, 0, 0, 0,
     ];
 }

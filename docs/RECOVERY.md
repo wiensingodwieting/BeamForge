@@ -76,3 +76,20 @@ not a cryptographic content guarantee. Refresh after replacing an archive.
 Apply/Start/Delete and server-config save also refuse a changed config.json.
 Profiles exceeding 2 MiB or 4096 entries, or containing invalid archive names,
 are refused; malformed existing profiles are preserved on save.
+
+PATCH-0011.1: Linux permits one BeamForge process per effective UID in the same
+network namespace, using a kernel-owned abstract Unix socket. A second start
+exits before creating the UI or modifying configuration. Closing the process
+releases the socket without a stale lockfile. This deliberately also blocks
+independent BeamForge configurations for the same UID. Other UIDs, separate
+network namespaces, older builds and external BeamMP launches are not covered;
+continue to use trusted private directories and stop other writers. A local
+process may occupy the socket name and deny startup. Do not bypass the guard.
+The guard is not inherited as a server lifetime lock; a surviving server after
+a crash still requires the existing external-process preflight.
+
+File opens on Linux compare metadata before and after opening, and deletion
+rechecks the scanned archive stamp inside the deployment transaction lock
+just before unlink. External writers can still race the final check; neither
+this nor metadata stamps guarantee immutable content. Windows is not changed
+into a supported deployment backend.
