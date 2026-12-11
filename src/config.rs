@@ -1,3 +1,5 @@
+pub(crate) mod app_config;
+
 use serde::{Deserialize, Serialize};
 use std::{fs, io::{Read, Write}, path::{Path, PathBuf}};
 use toml_edit::{DocumentMut, Item, Table, value};

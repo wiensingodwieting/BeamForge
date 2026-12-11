@@ -1,7 +1,7 @@
 //! Managed deployment. Unknown target entries are never removed.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -50,7 +50,13 @@ fn read_manifest(target: &Path, storage: &Path) -> Result<Links> {
     match entry(&p)? {
         None => Ok(Links::new()),
         Some(m) if m.is_file() && m.len() <= 4 * 1024 * 1024 => {
-            let data = fs::read(&p).map_err(err)?;
+            let file = OpenOptions::new().read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&p).map_err(err)?;
+            let meta = file.metadata().map_err(err)?;
+            if !meta.is_file() || meta.len() > 4 * 1024 * 1024 { return Err("Invalid deployment manifest".into()); }
+            let mut data = Vec::new();
+            file.take(4 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(err)?;
+            if data.len() > 4 * 1024 * 1024 { return Err("Manifest exceeds limit".into()); }
             let links: Links = serde_json::from_slice(&data).map_err(err)?;
             for (name, dest) in &links {
                 validate_name(name)?;
@@ -69,12 +75,17 @@ fn locked<T>(target: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     fs::DirBuilder::new().mode(0o700).create(&lock).map_err(|e| format!("Cannot acquire deployment lock (inspect pending transaction): {e}"))?;
     let result = f(&lock);
     if entry(&lock.join("keep"))?.is_some() { return result; }
-    for name in ["before.json", "after.json"] {
+    for name in ["before.json", "after.json", "before.present", "manifest.new"] {
         let p = lock.join(name);
         if entry(&p)?.is_some() { fs::remove_file(p).map_err(err)?; }
     }
     if let Err(e) = fs::remove_dir(&lock) { return Err(format!("Transaction lock cleanup failed: {e}; outcome: {}", if result.is_ok() { "committed" } else { "failed" })); }
     result
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path).and_then(|dir| dir.sync_all()).map_err(err)
 }
 
 fn write_new(path: &Path, data: &[u8]) -> Result<()> {
@@ -89,6 +100,7 @@ pub(crate) fn apply(storage: &Path, target: &Path, active: &HashSet<String>) -> 
 fn apply_inner(storage: &Path, target: &Path, active: &HashSet<String>, before_commit: impl FnOnce() -> Result<()>) -> Result<usize> {
     let (storage,target) = roots(storage,target)?;
     locked(&target, |lock| {
+        let manifest_existed = entry(&target.join(MANIFEST))?.is_some();
         let old = read_manifest(&target,&storage)?;
         let mut new = Links::new();
         for name in active { new.insert(name.clone(), source(&storage,name)?); }
@@ -115,10 +127,16 @@ fn apply_inner(storage: &Path, target: &Path, active: &HashSet<String>, before_c
         }
         let old_json = serde_json::to_vec_pretty(&old).map_err(err)?;
         let new_json = serde_json::to_vec_pretty(&new).map_err(err)?;
-        if new_json.len() > 4 * 1024 * 1024 { return Err("Manifest exceeds limit".into()); }
+        if old_json.len() > 4 * 1024 * 1024 || new_json.len() > 4 * 1024 * 1024 { return Err("Manifest exceeds limit".into()); }
         write_new(&lock.join("before.json"), &old_json)?;
         write_new(&lock.join("after.json"), &new_json)?;
+        write_new(&lock.join("before.present"), if manifest_existed { b"present\n" } else { b"absent\n" })?;
+        // Preserve both snapshots even after the commit rename.
+        write_new(&lock.join("manifest.new"), &new_json)?;
         write_new(&lock.join("keep"), b"Pending deployment\n")?;
+        // No target mutations until the journal and its directory entry are synced.
+        sync_dir(lock)?;
+        sync_dir(&target)?;
         let mut added = Vec::new();
         let mut removed = Vec::new();
         let change = (|| -> Result<()> {
@@ -137,7 +155,11 @@ fn apply_inner(storage: &Path, target: &Path, active: &HashSet<String>, before_c
                 }
             }
             before_commit()?;
-            fs::rename(lock.join("after.json"),target.join(MANIFEST)).map_err(err)?;
+            if entry(&target.join(MANIFEST))?.is_some() != manifest_existed || read_manifest(&target, &storage)? != old {
+                return Err("Deployment manifest changed externally".into());
+            }
+            sync_dir(&target)?;
+            fs::rename(lock.join("manifest.new"),target.join(MANIFEST)).map_err(err)?;
             Ok(())
         })();
         if let Err(e) = change {
@@ -153,11 +175,21 @@ fn apply_inner(storage: &Path, target: &Path, active: &HashSet<String>, before_c
                 }
             }
             if failures.is_empty() {
+                // If ownership information changed, do not unlock an uncertain state.
+                if entry(&target.join(MANIFEST))?.is_some() != manifest_existed
+                    || !read_manifest(&target, &storage).is_ok_and(|manifest| manifest == old) {
+                    return Err(format!("Deployment rolled back links: {e}; manifest changed, recovery required"));
+                }
+                sync_dir(&target)?;
                 fs::remove_file(lock.join("keep")).map_err(err)?;
                 return Err(format!("Deployment rolled back: {e}"));
             }
             return Err(format!("Deployment failed: {e}; rollback incomplete: {failures:?}; recovery required"));
         }
+        // Rename succeeded: do not roll back after this point. A sync failure
+        // leaves both snapshots and the lock for manual recovery.
+        sync_dir(&target).map_err(|e| format!("Manifest committed but sync failed; recovery required: {e}"))?;
+        sync_dir(lock).map_err(|e| format!("Manifest committed but journal sync failed; recovery required: {e}"))?;
         fs::remove_file(lock.join("keep")).map_err(err)?;
         Ok(new.len())
     })
@@ -246,4 +278,41 @@ mod tests {
         assert!(delete_archive(&s,&t,"a.zip").is_err());
         assert!(s.join("a.zip").is_file());
     }
+    #[test]
+    fn interrupted_deployment_preserves_both_snapshots_and_blocks_mutations() {
+        let (_tmp,s,t)=dirs();
+        for n in ["a.zip","b.zip"] { fs::write(s.join(n),b"fixture").unwrap(); }
+        apply(&s,&t,&names(&["a.zip"])).unwrap();
+        fs::write(t.join("manual.zip"),b"keep").unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = apply_inner(&s,&t,&names(&["b.zip"]), || panic!("simulated interrupted transaction"));
+        });
+        assert!(interrupted.is_err());
+        let lock = t.join(LOCK);
+        let before: Links = serde_json::from_slice(&fs::read(lock.join("before.json")).unwrap()).unwrap();
+        let after: Links = serde_json::from_slice(&fs::read(lock.join("after.json")).unwrap()).unwrap();
+        assert!(before.contains_key("a.zip"));
+        assert!(after.contains_key("b.zip"));
+        assert_eq!(fs::read(lock.join("before.present")).unwrap(), b"present\n");
+        assert!(lock.join("keep").is_file());
+        assert!(apply(&s,&t,&names(&["a.zip"])).is_err());
+        assert!(delete_archive(&s,&t,"a.zip").is_err());
+        assert_eq!(fs::read(t.join("manual.zip")).unwrap(),b"keep");
+    }
+    #[test]
+    fn external_manifest_edit_preserves_original_and_retains_journal() {
+        let (_tmp,s,t)=dirs();
+        for n in ["a.zip","b.zip"] { fs::write(s.join(n),b"fixture").unwrap(); }
+        apply(&s,&t,&names(&["a.zip"])).unwrap();
+        let result = apply_inner(&s,&t,&names(&["b.zip"]), || {
+            fs::write(t.join(MANIFEST), b"external edit").map_err(err)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(t.join(MANIFEST)).unwrap(), b"external edit");
+        assert!(matches_link(&t.join("a.zip"), &s.join("a.zip")).unwrap());
+        assert!(entry(&t.join("b.zip")).unwrap().is_none());
+        assert!(t.join(LOCK).join("keep").is_file());
+        assert!(t.join(LOCK).join("after.json").is_file());
+    }
+
 }

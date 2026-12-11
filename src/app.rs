@@ -53,6 +53,7 @@ type ConflictResult = HashMap<String, String>;
 
 pub(crate) struct AppState {
     pub(crate) config: Config,
+    config_file: Result<config::app_config::AppConfigFile, String>,
     map_previews: Option<PathBuf>,
     preview_cache: Option<mods::PreviewCache>,
     mod_preview_dir: Option<std::sync::Arc<tempfile::TempDir>>,
@@ -91,16 +92,17 @@ pub(crate) struct AppState {
 impl AppState {
     pub(crate) fn new(map_previews: Option<PathBuf>) -> Self {
         let _ = fs::create_dir_all(PROFILES_DIR);
-        let config: Config = fs::read_to_string(CONFIG_FILE)
-            .ok()
-            .and_then(|data| serde_json::from_str(&data).ok())
-            .unwrap_or_default();
+        let (config_file, config) = match config::app_config::AppConfigFile::load(Path::new(CONFIG_FILE)) {
+            Ok((file, config)) => (Ok(file), config),
+            Err(error) => (Err(error), Config::default()),
+        };
 
         let is_first_run = config.storage_path.is_empty() || config.target_path.is_empty();
 
         let preview_cache = map_previews.as_deref().and_then(mods::PreviewCache::open);
         let mut state = Self {
             config,
+            config_file,
             preview_cache,
             map_previews,
             mod_preview_dir: None,
@@ -200,10 +202,14 @@ impl AppState {
         items
     }
 
-    pub(crate) fn save_config(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
-            let _ = fs::write(CONFIG_FILE, json);
-        }
+    pub(crate) fn config_error(&self) -> Option<&str> {
+        self.config_file.as_ref().err().map(String::as_str)
+    }
+
+    pub(crate) fn save_config(&mut self, next: Config) -> Result<(), String> {
+        self.config_file.as_mut().map_err(|e| e.clone())?.save(&next)?;
+        self.config = next;
+        Ok(())
     }
 
     pub(crate) fn scan_mods(&mut self) {
@@ -222,6 +228,11 @@ impl AppState {
         self.preview_warning.clear();
         self.page = 0;
         self.conflict_worker.cancel();
+        if let Some(error) = self.config_error().map(str::to_owned) {
+            self.catalog_worker.cancel();
+            self.catalog_status = error;
+            return;
+        }
         self.catalog_worker.request(PathBuf::from(&self.config.storage_path));
     }
 
@@ -263,6 +274,7 @@ impl AppState {
     }
 
     pub(crate) fn ensure_catalog_ready(&self) -> Result<(), String> {
+        if let Some(error) = self.config_error() { return Err(error.into()); }
         if self.catalog_ready { Ok(()) } else { Err("Mod catalog is unavailable; finish a successful Refresh first".into()) }
     }
 

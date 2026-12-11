@@ -44,6 +44,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
 
     ui.set_grid_view(state.borrow().saved_grid_view());
     state.borrow_mut().sync_ui(&ui);
+    if let Some(error) = state.borrow().config_error() {
+        eprintln!("Application settings unavailable: {error}");
+        show_toast(&ui.as_weak(), error.to_owned(), true);
+    }
 
     // Background timer to poll server process state and stream logs
     let timer = slint::Timer::default();
@@ -688,8 +692,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
                     return;
                 }
-                st.config.storage_path = folder.to_string_lossy().to_string();
-                st.save_config();
+                let Some(path) = folder.to_str() else {
+                    show_toast(&ui_weak, "Path is not valid Unicode".into(), true);
+                    return;
+                };
+                let mut next = st.config.clone();
+                next.storage_path = path.to_owned();
+                if let Err(e) = st.save_config(next) {
+                    show_toast(&ui_weak, e, true);
+                    return;
+                }
                 st.scan_mods();
                 if let Some(ui) = ui_weak.upgrade() {
                     st.sync_ui(&ui);
@@ -709,8 +721,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
                     return;
                 }
-                st.config.target_path = folder.to_string_lossy().to_string();
-                st.save_config();
+                let Some(path) = folder.to_str() else {
+                    show_toast(&ui_weak, "Path is not valid Unicode".into(), true);
+                    return;
+                };
+                let mut next = st.config.clone();
+                next.target_path = path.to_owned();
+                if let Err(e) = st.save_config(next) {
+                    show_toast(&ui_weak, e, true);
+                    return;
+                }
                 if let Some(ui) = ui_weak.upgrade() {
                     st.sync_ui(&ui);
                 }
@@ -729,8 +749,16 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     show_toast(&ui_weak, "Stop the managed server before changing paths".into(), true);
                     return;
                 }
-                st.config.server_bin_path = file.to_string_lossy().to_string();
-                st.save_config();
+                let Some(path) = file.to_str() else {
+                    show_toast(&ui_weak, "Path is not valid Unicode".into(), true);
+                    return;
+                };
+                let mut next = st.config.clone();
+                next.server_bin_path = path.to_owned();
+                if let Err(e) = st.save_config(next) {
+                    show_toast(&ui_weak, e, true);
+                    return;
+                }
                 if let Some(ui) = ui_weak.upgrade() {
                     st.sync_ui(&ui);
                 }
