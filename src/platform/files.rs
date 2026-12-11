@@ -47,6 +47,56 @@ pub(crate) fn is_plain_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && !is_reparse(metadata)
 }
 
+/// Open an existing regular file without following a final symlink on Linux.
+/// Parent directories are not pinned; this is not a sandbox.
+pub(crate) fn open_plain_file(path: &Path) -> io::Result<fs::File> {
+    if !is_plain_file(&fs::symlink_metadata(path)?) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !is_plain_file(&file.metadata()?) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Detect ordinary replacement and edits between scan and mutation. Not a
+/// cryptographic content identity and not a guarantee against a racing writer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(target_os = "linux")]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    pub(crate) fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
+        if !is_plain_file(meta) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a regular file"));
+        }
+        #[cfg(target_os = "linux")]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified()?,
+            #[cfg(target_os = "linux")]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    pub(crate) fn at(path: &Path) -> io::Result<Self> {
+        Self::from_metadata(&fs::symlink_metadata(path)?)
+    }
+}
+
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(false);
@@ -83,6 +133,24 @@ pub(crate) fn preview_tempdir() -> io::Result<tempfile::TempDir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn plain_open_and_stamp_reject_replacement_and_links() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let stamp = FileStamp::at(&path).unwrap();
+        assert_eq!(stamp, FileStamp::from_metadata(&open_plain_file(&path).unwrap().metadata().unwrap()).unwrap());
+        let next = root.path().join("new");
+        fs::write(&next, b"new").unwrap();
+        fs::rename(&next, &path).unwrap();
+        assert_ne!(stamp, FileStamp::at(&path).unwrap());
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(open_plain_file(&link).is_err());
+        assert!(FileStamp::at(&link).is_err());
+    }
 
     #[test]
     fn rejects_path_components() {

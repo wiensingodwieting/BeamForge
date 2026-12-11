@@ -11,10 +11,22 @@ pub(crate) struct ModMeta {
     pub(crate) size_bytes: u64,
     pub(crate) size_str: String,
     pub(crate) mtime: u64,
+    #[serde(skip)]
+    pub(crate) stamp: Option<crate::platform::files::FileStamp>,
     #[serde(default)]
     pub(crate) map_path: String,
     #[serde(default)]
     pub(crate) preview_file: String,
+}
+
+impl ModMeta {
+    pub(crate) fn verify_scanned_file(&self, path: &Path) -> Result<(), String> {
+        let current = crate::platform::files::FileStamp::at(path).map_err(|e| e.to_string())?;
+        if self.stamp.as_ref() != Some(&current) {
+            return Err(format!("Archive changed since scan: {}; refresh before proceeding", self.filename));
+        }
+        Ok(())
+    }
 }
 
 fn clean_mod_name(filename: &str) -> String {
@@ -178,6 +190,7 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &
         size_bytes,
         size_str,
         mtime,
+        stamp: None,
         map_path,
         preview_file: String::new(),
     })

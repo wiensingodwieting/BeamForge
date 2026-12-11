@@ -48,6 +48,13 @@ impl AppConfigFile {
         Ok((Self { path, original }, config))
     }
 
+    pub(crate) fn ensure_current(&self) -> Result<(), String> {
+        if read(&self.path)? != self.original {
+            return Err("config.json changed externally; restart BeamForge before continuing".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn save(&mut self, config: &Config) -> Result<(), String> {
         // Preserve unknown settings for forwards compatibility.
         let mut doc: serde_json::Value = match &self.original {
@@ -90,6 +97,18 @@ impl AppConfigFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stale_application_paths_are_detected_before_mutation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let (mut file, config) = AppConfigFile::load(&path).unwrap();
+        file.ensure_current().unwrap();
+        file.save(&config).unwrap();
+        file.ensure_current().unwrap();
+        fs::write(&path, b"{}").unwrap();
+        assert!(file.ensure_current().is_err());
+    }
+
     #[test]
     fn creates_and_updates_without_losing_unknown_settings() {
         let dir = tempfile::tempdir().unwrap();

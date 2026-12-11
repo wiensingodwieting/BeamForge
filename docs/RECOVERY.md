@@ -69,4 +69,10 @@ safety behavior. Actual power-loss testing remains required.
 This procedure is intentionally conservative. It is not automatic recovery,
 not full multi-file atomicity, and not protection against hostile concurrent
 modification by another process of the same user. Complete TOCTOU protection,
-source identity, legacy migration tooling, and Windows deployment remain open.
+strong source identity (including after deployment), legacy migration tooling, and Windows deployment remain open.
+
+PATCH-0011 adds a metadata-based stale archive check before Apply/Start/Delete,
+not a cryptographic content guarantee. Refresh after replacing an archive.
+Apply/Start/Delete and server-config save also refuse a changed config.json.
+Profiles exceeding 2 MiB or 4096 entries, or containing invalid archive names,
+are refused; malformed existing profiles are preserved on save.

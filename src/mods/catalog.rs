@@ -53,7 +53,8 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
             Err(e) => { eprintln!("Skipping invalid archive {name:?}: {e:?}"); catalog.rejected += 1; continue; }
         };
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-        let item = parse_mod_zip(&path, mtime, meta.len(), &mut zip)?;
+        let mut item = parse_mod_zip(&path, mtime, meta.len(), &mut zip)?;
+        let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
         let mut resources = Vec::new();
         for i in 0..zip.len() {
             cancelled(cancel)?;
@@ -70,6 +71,10 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         }
         resources.sort_unstable();
         resources.dedup();
+        if files::FileStamp::at(&path).map_err(|e| e.to_string())? != stamp {
+            return Err(format!("Archive changed during scan: {name}; refresh the library"));
+        }
+        item.stamp = Some(stamp);
         index.insert(name.to_owned(), resources);
         catalog.mods.push(item);
     }
@@ -143,6 +148,21 @@ pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &Atom
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_snapshot_refuses_replaced_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("good.zip");
+        fs::write(&path, archive::fixtures::VALID_PREVIEW).unwrap();
+        let catalog = scan(root.path(), &AtomicBool::new(false)).unwrap();
+        let item = &catalog.mods[0];
+        item.verify_scanned_file(&path).unwrap();
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, archive::fixtures::VALID_PREVIEW).unwrap();
+        fs::rename(replacement, &path).unwrap();
+        assert!(item.verify_scanned_file(&path).is_err());
+    }
+
     #[test]
     fn indexes_valid_archives_and_rejects_invalid() {
         let root = tempfile::tempdir().unwrap();

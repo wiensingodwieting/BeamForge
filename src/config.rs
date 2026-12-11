@@ -59,7 +59,7 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(_) => return Err("Cannot inspect server config".into()),
     }
     let mut bytes = Vec::new();
-    fs::File::open(path).map_err(|_| "Cannot open server config")?
+    files::open_plain_file(path).map_err(|_| "Cannot open server config")?
         .take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "Cannot read server config")?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES { return Err("Server config exceeds 1 MiB".into()); }
     Ok(Some(bytes))

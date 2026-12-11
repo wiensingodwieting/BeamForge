@@ -20,7 +20,15 @@ pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
     if !files::is_plain_file(&meta) || meta.len() > MAX_ARCHIVE_BYTES {
         return Err("Archive is not a regular file or exceeds 16 GiB".into());
     }
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let file = files::open_plain_file(path).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    if opened.len() > MAX_ARCHIVE_BYTES {
+        return Err("Archive exceeds 16 GiB".into());
+    }
+    if files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?
+        != files::FileStamp::from_metadata(&opened).map_err(|e| e.to_string())? {
+        return Err("Archive changed while opening; refresh the library".into());
+    }
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     if archive.len() > MAX_ENTRIES { return Err("Archive has too many entries".into()); }
     let mut total = 0usize;

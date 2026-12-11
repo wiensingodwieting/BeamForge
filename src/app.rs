@@ -370,9 +370,8 @@ impl AppState {
                     && fs::symlink_metadata(&path).is_ok_and(|m| platform::files::is_plain_file(&m))
                     && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| platform::files::validate_component(n).is_ok()) {
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                        let count = fs::read_to_string(&path)
+                        let count = profiles::load(&path)
                             .ok()
-                            .and_then(|d| serde_json::from_str::<Vec<String>>(&d).ok())
                             .map(|v| v.len() as i32)
                             .unwrap_or(0);
                         self.presets.push(PresetItem {
@@ -405,13 +404,7 @@ impl AppState {
             let filename = format!("{}.json", safe_name);
             platform::files::validate_component(&filename)?;
             let path = dir.join(filename);
-            if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
-                return Err("Profile is not a regular file".into());
-            }
-            let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let mods: Vec<String> = serde_json::from_str(&data).map_err(|e| e.to_string())?;
-            for name in &mods { filesystem::deployment::validate_name(name)?; }
-            Ok(mods)
+            profiles::load(&path)
         })();
         match result {
             Ok(mods) => {
@@ -466,6 +459,7 @@ impl AppState {
     }
 
     pub(crate) fn ensure_server_idle(&self) -> Result<(), String> {
+        self.config_file.as_ref().map_err(|e| e.clone())?.ensure_current()?;
         self.server.can_start()?;
         platform::ensure_no_external_server()
     }
@@ -486,10 +480,12 @@ impl AppState {
         }
         for name in &self.active_mods {
             filesystem::deployment::validate_name(name)?;
-            if !self.all_mods.iter().any(|m| &m.filename == name) {
-                return Err(format!("Selected archive is missing or invalid: {name}"));
-            }
-            mods::archive::open(&Path::new(&self.config.storage_path).join(name))?;
+            let item = self.all_mods.iter().find(|m| &m.filename == name)
+                .ok_or_else(|| format!("Selected archive is missing or invalid: {name}"))?;
+            let path = Path::new(&self.config.storage_path).join(name);
+            item.verify_scanned_file(&path)?;
+            mods::archive::open(&path)?;
+            item.verify_scanned_file(&path)?;
         }
         filesystem::deployment::apply(
             Path::new(&self.config.storage_path),
@@ -633,9 +629,9 @@ impl AppState {
     pub(crate) fn delete_mod_from_storage(&mut self, filename: &str) -> Result<(), String> {
         self.ensure_catalog_ready()?;
         let safe_filename = filename.to_string();
-        if !self.all_mods.iter().any(|m| m.filename == safe_filename) {
-            return Err("Mod is not present in the scanned storage".into());
-        }
+        let item = self.all_mods.iter().find(|m| m.filename == safe_filename)
+            .ok_or("Mod is not present in the scanned storage")?;
+        item.verify_scanned_file(&Path::new(&self.config.storage_path).join(filename))?;
         filesystem::deployment::delete_archive(
             Path::new(&self.config.storage_path),
             Path::new(&self.config.target_path),
