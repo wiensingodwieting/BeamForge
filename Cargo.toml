@@ -14,6 +14,8 @@ serde_json = "1.0.157"
 rfd = "0.15"
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
 tempfile = "3.27.0"
+toml_edit = "0.25.19"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 slint-build = "1.9"

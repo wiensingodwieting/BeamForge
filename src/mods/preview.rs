@@ -1,0 +1,144 @@
+use std::{fs, path::{Path, PathBuf}};
+
+pub(crate) fn extract_zip_preview(zip_path: &Path, out_base: &Path) -> Option<PathBuf> {
+    let mut archive = super::archive::open(zip_path).ok()?;
+
+    let mut best_index = None;
+    let mut best_priority = 0i32;
+
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            if let Ok(entry_name) = entry.name() {
+                let name = entry_name.to_lowercase();
+                if name.starts_with("__macosx") || name.ends_with('/') {
+                    continue;
+                }
+                if !(name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")) {
+                    continue;
+                }
+                if entry.size() > super::archive::MAX_PREVIEW_BYTES as u64 { continue; }
+
+                // Skip texture/material files — these are NOT preview images
+                let basename = name.rsplit('/').next().unwrap_or(&name);
+                if basename.contains("_d.") || basename.contains("_n.") || basename.contains("_s.")
+                    || basename.contains("_nm.") || basename.contains("_spec.")
+                    || basename.contains("_diff.") || basename.contains("_norm.")
+                    || basename.contains("_ao.") || basename.contains("_rough.")
+                    || basename.contains("_metal.") || basename.contains("_emissive.")
+                    || basename.contains("_alpha.") || basename.contains("_mask.")
+                    || basename.contains("_env.") || basename.contains("_gloss.")
+                    || basename.contains("_c.") || basename.contains("_b.")
+                    || basename.contains("uv_") || basename.contains("_uv.") || basename.contains("uvs")
+                    || basename.contains("skin") || basename.contains("livery")
+                    || basename.contains("glass") || basename.contains("gauge")
+                    || basename.contains("cubemap") || basename.contains("reflection")
+                    || basename.contains("suspension") || basename.contains("brake")
+                {
+                    continue;
+                }
+                // Skip files deep in skins/ or textures/ subdirectories
+                if name.contains("/skins/") || name.contains("/textures/")
+                    || name.contains("/materials/") || name.contains("/liveries/")
+                {
+                    continue;
+                }
+
+                // Priority: higher = better match for a vehicle/map preview
+                let parts: Vec<&str> = name.split('/').collect();
+                let depth = parts.len();
+
+                let is_vehicle = name.starts_with("vehicles/");
+                let is_level = name.starts_with("levels/");
+
+                // Check if image filename contains model folder name (e.g. vehicles/jzx100/jzx100.png)
+                let matches_model_name = if is_vehicle && depth >= 3 {
+                    let model_folder = parts[1];
+                    !model_folder.is_empty() && basename.contains(model_folder)
+                } else {
+                    false
+                };
+
+                let priority = if is_vehicle && (basename == "default.jpg" || basename == "default.png") {
+                    // Canonical official vehicle preview config
+                    100
+                } else if is_level && basename.contains("preview") {
+                    // Level preview screenshot
+                    95
+                } else if is_level && basename.contains("quickrace") {
+                    // Quickrace map thumbnail
+                    90
+                } else if is_vehicle && basename.contains("preview") {
+                    85
+                } else if basename == "icon.png" || basename == "icon.jpg" {
+                    80
+                } else if basename.contains("thumbnail") {
+                    75
+                } else if matches_model_name {
+                    // Filename contains the vehicle name (e.g. jzx100.png in jzx100 folder)
+                    70
+                } else if is_vehicle && (3..=5).contains(&depth) {
+                    // Any clean non-texture image in vehicle folder
+                    55
+                } else if is_level && (3..=5).contains(&depth) {
+                    // Any clean non-texture image in level folder
+                    50
+                } else if depth <= 2 || basename.contains("default") {
+                    // Root-level or default image
+                    35
+                } else {
+                    -1
+                };
+
+                if priority > best_priority {
+                    best_index = Some(i);
+                    best_priority = priority;
+                }
+            }
+        }
+    }
+
+    let entry = archive.by_index(best_index?).ok()?;
+    let buf = super::archive::read_limited(entry, super::archive::MAX_PREVIEW_BYTES).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format().ok()?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) { return None; }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let thumbnail = decoded.thumbnail(640, 360);
+    let target = out_base.with_extension("png");
+    let mut out = crate::platform::files::create_private_file(&target).ok()?;
+    let result = thumbnail.write_to(&mut out, image::ImageFormat::Png);
+    drop(out);
+    if result.is_err() { let _ = fs::remove_file(&target); return None; }
+    Some(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mods::archive::fixtures;
+    #[test]
+    fn valid_original_preview_is_resized_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("good.zip");
+        fs::write(&archive, fixtures::VALID_PREVIEW).unwrap();
+        let base = root.path().join("thumb");
+        let path = extract_zip_preview(&archive, &base).unwrap();
+        assert_eq!(image::image_dimensions(&path).unwrap(), (640, 360));
+        let before = fs::read(&path).unwrap();
+        assert!(extract_zip_preview(&archive, &base).is_none());
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+    #[test]
+    fn huge_declared_image_is_rejected_without_output() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("large.zip");
+        fs::write(&archive, fixtures::LARGE_PREVIEW).unwrap();
+        let base = root.path().join("thumb");
+        assert!(extract_zip_preview(&archive, &base).is_none());
+        assert!(!base.with_extension("png").exists());
+    }
+}

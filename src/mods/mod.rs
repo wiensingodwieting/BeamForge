@@ -1,3 +1,7 @@
 mod metadata;
 
-pub(crate) use metadata::{format_size, normalize_category, parse_mod_zip, ModMeta};
+pub(crate) use metadata::{format_size, parse_mod_zip, ModMeta};
+
+pub(crate) mod archive;
+mod preview;
+pub(crate) use preview::extract_zip_preview;

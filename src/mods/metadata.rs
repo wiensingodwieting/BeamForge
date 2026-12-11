@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Read;
+use super::archive;
 use std::path::Path;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -52,7 +51,7 @@ pub(crate) fn normalize_category(cat: &str) -> String {
     }
 }
 
-pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta {
+pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> Result<ModMeta, String> {
     let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     let size_str = format_size(size_bytes);
     let mut title = String::new();
@@ -67,8 +66,9 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta
         category = "Other".into();
     }
 
-    if let Ok(file) = fs::File::open(path) {
-        if let Ok(mut archive) = zip::ZipArchive::new(file) {
+    {
+        let mut archive = archive::open(path)?;
+        {
             let mut is_level = false;
             let mut is_vehicle = false;
 
@@ -101,6 +101,7 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta
                 category = "Cars".into();
             }
 
+            let mut inspected = 0;
             for i in 0..archive.len() {
                 let is_info = {
                     if let Ok(f) = archive.by_index(i) {
@@ -115,10 +116,11 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta
                 };
 
                 if is_info {
+                    if inspected >= 64 { break; }
+                    inspected += 1;
                     if let Ok(f) = archive.by_index(i) {
-                        let mut buf = Vec::new();
-                        let mut take = f.take(65536);
-                        if take.read_to_end(&mut buf).is_ok() {
+                        if f.size() > archive::MAX_METADATA_BYTES as u64 { continue; }
+                        if let Ok(buf) = archive::read_limited(f, archive::MAX_METADATA_BYTES) {
                             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
                                 if let Some(obj) = val.as_object() {
                                     if title.is_empty() {
@@ -166,7 +168,7 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta
         title = clean_mod_name(&filename);
     }
 
-    ModMeta {
+    Ok(ModMeta {
         filename,
         title,
         category: normalize_category(&category),
@@ -176,7 +178,7 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> ModMeta
         mtime,
         map_path,
         preview_file: String::new(),
-    }
+    })
 }
 
 #[cfg(test)]

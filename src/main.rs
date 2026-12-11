@@ -2,7 +2,6 @@ use slint::{ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
@@ -15,13 +14,12 @@ mod platform;
 mod server;
 
 use config::{load_server_config_toml, save_server_config_toml, Config};
-use mods::{format_size, normalize_category, parse_mod_zip, ModMeta};
+use mods::{format_size, parse_mod_zip, ModMeta};
 
 slint::include_modules!();
 
 const CONFIG_FILE: &str = "config.json";
 const PROFILES_DIR: &str = "profiles";
-const CACHE_FILE: &str = "mods_cache.json";
 
 fn sanitize_profile_name(name: &str) -> String {
     name.chars()
@@ -46,266 +44,13 @@ const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
     ("Derby Arena", "/levels/derby/info.json", "derby.jpg", include_bytes!("../ui/maps/derby.jpg")),
 ];
 
-fn extract_map_path_from_zip(zip_path: &Path) -> Option<String> {
-    let file = fs::File::open(zip_path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
-
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            if let Ok(entry_name) = entry.name() {
-                if entry_name.starts_with("levels/") {
-                    if entry_name.ends_with("/info.json") && entry_name.matches('/').count() == 2 {
-                        return Some(format!("/{}", entry_name));
-                    }
-                    let parts: Vec<&str> = entry_name.split('/').collect();
-                    if parts.len() >= 2 && !parts[1].is_empty() && parts[1] != "info.json" {
-                        return Some(format!("/levels/{}/info.json", parts[1]));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_zip_preview(zip_path: &Path, out_base: &Path) -> Option<PathBuf> {
-    let file = fs::File::open(zip_path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
-
-    let mut best_index = None;
-    let mut best_priority = 0i32;
-    let mut best_ext = "jpg";
-
-    for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
-            if let Ok(entry_name) = entry.name() {
-                let name = entry_name.to_lowercase();
-                if name.starts_with("__macosx") || name.ends_with('/') {
-                    continue;
-                }
-                let ext = if name.ends_with(".png") {
-                    "png"
-                } else if name.ends_with(".jpg") || name.ends_with(".jpeg") {
-                    "jpg"
-                } else {
-                    continue;
-                };
-
-                // Skip texture/material files — these are NOT preview images
-                let basename = name.rsplit('/').next().unwrap_or(&name);
-                if basename.contains("_d.") || basename.contains("_n.") || basename.contains("_s.")
-                    || basename.contains("_nm.") || basename.contains("_spec.")
-                    || basename.contains("_diff.") || basename.contains("_norm.")
-                    || basename.contains("_ao.") || basename.contains("_rough.")
-                    || basename.contains("_metal.") || basename.contains("_emissive.")
-                    || basename.contains("_alpha.") || basename.contains("_mask.")
-                    || basename.contains("_env.") || basename.contains("_gloss.")
-                    || basename.contains("_c.") || basename.contains("_b.")
-                    || basename.contains("uv_") || basename.contains("_uv.") || basename.contains("uvs")
-                    || basename.contains("skin") || basename.contains("livery")
-                    || basename.contains("glass") || basename.contains("gauge")
-                    || basename.contains("cubemap") || basename.contains("reflection")
-                    || basename.contains("suspension") || basename.contains("brake")
-                {
-                    continue;
-                }
-                // Skip files deep in skins/ or textures/ subdirectories
-                if name.contains("/skins/") || name.contains("/textures/")
-                    || name.contains("/materials/") || name.contains("/liveries/")
-                {
-                    continue;
-                }
-
-                // Priority: higher = better match for a vehicle/map preview
-                let parts: Vec<&str> = name.split('/').collect();
-                let depth = parts.len();
-
-                let is_vehicle = name.starts_with("vehicles/");
-                let is_level = name.starts_with("levels/");
-
-                // Check if image filename contains model folder name (e.g. vehicles/jzx100/jzx100.png)
-                let matches_model_name = if is_vehicle && depth >= 3 {
-                    let model_folder = parts[1];
-                    !model_folder.is_empty() && basename.contains(model_folder)
-                } else {
-                    false
-                };
-
-                let priority = if is_vehicle && (basename == "default.jpg" || basename == "default.png" || basename == "default.webp") {
-                    // Canonical official vehicle preview config
-                    100
-                } else if is_level && basename.contains("preview") {
-                    // Level preview screenshot
-                    95
-                } else if is_level && basename.contains("quickrace") {
-                    // Quickrace map thumbnail
-                    90
-                } else if is_vehicle && basename.contains("preview") {
-                    85
-                } else if basename == "icon.png" || basename == "icon.jpg" || basename == "icon.webp" {
-                    80
-                } else if basename.contains("thumbnail") {
-                    75
-                } else if matches_model_name {
-                    // Filename contains the vehicle name (e.g. jzx100.png in jzx100 folder)
-                    70
-                } else if is_vehicle && depth >= 3 && depth <= 5 {
-                    // Any clean non-texture image in vehicle folder
-                    55
-                } else if is_level && depth >= 3 && depth <= 5 {
-                    // Any clean non-texture image in level folder
-                    50
-                } else if depth <= 2 || basename.contains("default") {
-                    // Root-level or default image
-                    35
-                } else {
-                    -1
-                };
-
-                if priority > best_priority {
-                    best_index = Some(i);
-                    best_priority = priority;
-                    best_ext = ext;
-                }
-            }
-        }
-    }
-
-    if let Some(idx) = best_index {
-        if let Ok(entry) = archive.by_index(idx) {
-            let mut buf = Vec::new();
-            let mut take = entry.take(16 * 1024 * 1024);
-            if take.read_to_end(&mut buf).is_ok() && buf.len() > 8 {
-                let actual_ext = if buf.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    "png"
-                } else if buf.starts_with(b"\xff\xd8\xff") {
-                    "jpg"
-                } else if buf.starts_with(b"RIFF") && buf.len() > 12 && &buf[8..12] == b"WEBP" {
-                    "webp"
-                } else {
-                    best_ext
-                };
-                let target = out_base.with_extension(actual_ext);
-                if fs::write(&target, &buf).is_ok() {
-                    return Some(target);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn start_background_preview_extraction(
-    ui_weak: slint::Weak<AppWindow>,
-    state: Rc<RefCell<AppState>>,
-) {
-    let (storage, missing): (String, Vec<String>) = {
-        let st = state.borrow();
-        let previews_dir = PathBuf::from(".previews");
-        let _ = fs::create_dir_all(&previews_dir);
-        let list: Vec<String> = st
-            .all_mods
-            .iter()
-            .filter_map(|m| {
-                if m.preview_file == "none" {
-                    return None;
-                }
-                if !m.preview_file.is_empty() && Path::new(&m.preview_file).exists() {
-                    return None;
-                }
-                Some(m.filename.clone())
-            })
-            .collect();
-        (st.config.storage_path.clone(), list)
-    };
-
-    if missing.is_empty() {
-        return;
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
-
-    std::thread::spawn(move || {
-        let previews_dir = PathBuf::from(".previews");
-        let _ = fs::create_dir_all(&previews_dir);
-
-        for filename in missing {
-            let zip_path = Path::new(&storage).join(&filename);
-            let safe_name = filename.replace(|c: char| !c.is_alphanumeric() && c != '.', "_");
-            let out_base = previews_dir.join(&safe_name);
-            let res = extract_zip_preview(&zip_path, &out_base);
-            let target_str = if let Some(target) = res {
-                target.to_string_lossy().into_owned()
-            } else {
-                "none".to_string()
-            };
-            let _ = tx.send((filename, target_str));
-        }
-    });
-
-    // Stream updates live to main thread so UI updates immediately as each mod is processed
-    let timer = Rc::new(slint::Timer::default());
-    let timer_clone = timer.clone();
-    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
-        let mut any_new = false;
-        let mut updates = Vec::new();
-        let mut done = false;
-
-        loop {
-            match rx.try_recv() {
-                Ok((fname, pfile)) => {
-                    updates.push((fname, pfile));
-                    any_new = true;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    done = true;
-                    break;
-                }
-            }
-        }
-
-        if any_new {
-            let mut st = state.borrow_mut();
-            let mut cache: HashMap<String, ModMeta> = fs::read_to_string(CACHE_FILE)
-                .ok()
-                .and_then(|data| serde_json::from_str(&data).ok())
-                .unwrap_or_default();
-
-            for (fname, pfile) in updates {
-                if let Some(m) = st.all_mods.iter_mut().find(|m| m.filename == fname) {
-                    m.preview_file = pfile.clone();
-                    if pfile != "none" {
-                        if let Ok(img) = slint::Image::load_from_path(Path::new(&pfile)) {
-                            st.image_cache.insert(fname.clone(), Some(img));
-                        }
-                    } else {
-                        st.image_cache.insert(fname.clone(), None);
-                    }
-                }
-                if let Some(cm) = cache.get_mut(&fname) {
-                    cm.preview_file = pfile;
-                }
-            }
-            let _ = fs::write(CACHE_FILE, serde_json::to_string(&cache).unwrap_or_default());
-            if let Some(ui) = ui_weak.upgrade() {
-                st.sync_mods_ui(&ui);
-            }
-        }
-
-        if done {
-            timer_clone.stop();
-        }
-    });
-
-    // Keep timer alive by leaking it (it stops itself after receiving)
-    std::mem::forget(timer);
-}
-
 struct AppState {
     config: Config,
     map_previews: Option<PathBuf>,
-    map_preview_slots: RefCell<HashMap<PathBuf, usize>>,
+    mod_preview_dir: Option<std::sync::Arc<tempfile::TempDir>>,
+    preview_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
+    preview_worker: Option<std::thread::JoinHandle<()>>,
+    preview_pending: bool,
     all_mods: Vec<ModMeta>,
     active_mods: HashSet<String>,
     profile_load_failed: bool,
@@ -320,6 +65,7 @@ struct AppState {
     server_logs: Vec<String>,
     show_console: bool,
     show_server_config: bool,
+    server_config_edit: Option<config::ServerConfigEdit>,
     image_cache: HashMap<String, Option<slint::Image>>,
     active_conflicts: HashMap<String, String>,
     mod_files_cache: HashMap<String, Vec<String>>,
@@ -338,7 +84,10 @@ impl AppState {
         let mut state = Self {
             config,
             map_previews,
-            map_preview_slots: RefCell::new(HashMap::new()),
+            mod_preview_dir: None,
+            preview_rx: None,
+            preview_worker: None,
+            preview_pending: false,
             all_mods: Vec::new(),
             active_mods: HashSet::new(),
             profile_load_failed: false,
@@ -353,6 +102,7 @@ impl AppState {
             server_logs: Vec::new(),
             show_console: false,
             show_server_config: false,
+            server_config_edit: None,
             image_cache: HashMap::new(),
             active_conflicts: HashMap::new(),
             mod_files_cache: HashMap::new(),
@@ -394,35 +144,13 @@ impl AppState {
         }
 
         // 2. Mod maps
-        let fallback_img_path = preview_dir.map(|dir| dir.join("gridmap_v2.jpg"));
         for m in &self.all_mods {
             if m.category == "Maps" {
-                let mut map_path = m.map_path.clone();
-                let zip_path = Path::new(&self.config.storage_path).join(&m.filename);
-
-                if map_path.is_empty() && zip_path.exists() {
-                    map_path = extract_map_path_from_zip(&zip_path).unwrap_or_default();
-                }
-
-                if map_path.is_empty() || added_paths.contains(&map_path) {
-                    continue;
-                }
-
-                // Give each archive path its own slot for this application session.
-                // Keep the existing reuse behavior; content-based invalidation is a later step.
-                let preview_file = preview_dir.and_then(|dir| {
-                    let mut slots = self.map_preview_slots.borrow_mut();
-                    let next = slots.len();
-                    let slot = *slots.entry(zip_path.clone()).or_insert(next);
-                    drop(slots);
-                    let base = dir.join(format!("mod-{slot}.preview"));
-                    ["jpg", "png", "webp", "jpeg"].into_iter()
-                        .map(|ext| base.with_extension(ext))
-                        .find(|path| path.is_file())
-                        .or_else(|| zip_path.exists().then(|| extract_zip_preview(&zip_path, &base)).flatten())
-                });
-                let img = preview_file.as_ref().or(fallback_img_path.as_ref())
-                    .and_then(|path| slint::Image::load_from_path(path).ok()).unwrap_or_default();
+                let map_path = m.map_path.clone();
+                if map_path.is_empty() || added_paths.contains(&map_path) { continue; }
+                let img = if m.preview_file.is_empty() { slint::Image::default() } else {
+                    slint::Image::load_from_path(Path::new(&m.preview_file)).unwrap_or_default()
+                };
 
                 items.push(MapItem {
                     title: m.title.clone().into(),
@@ -444,50 +172,88 @@ impl AppState {
     }
 
     fn scan_mods(&mut self) {
+        // Old workers see a disconnected receiver. They cannot update this generation.
+        self.preview_rx = None;
+        self.mod_preview_dir = None;
         self.all_mods.clear();
-        let cache: HashMap<String, ModMeta> = fs::read_to_string(CACHE_FILE)
-            .ok()
-            .and_then(|data| serde_json::from_str(&data).ok())
-            .unwrap_or_default();
-
-        let mut new_cache = HashMap::new();
+        self.image_cache.clear();
+        self.mod_files_cache.clear();
         if let Ok(entries) = fs::read_dir(&self.config.storage_path) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("zip") {
-                    if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
-                        let meta = fs::metadata(&path).ok();
-                        let mtime = meta
-                            .as_ref()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let size_bytes = meta.map(|m| m.len()).unwrap_or(0);
-
-                        let mut mod_info = if let Some(cached) = cache.get(filename) {
-                            if cached.mtime == mtime && cached.size_bytes == size_bytes && (!cached.map_path.is_empty() || cached.category != "Maps") {
-                                cached.clone()
-                            } else {
-                                parse_mod_zip(&path, mtime, size_bytes)
-                            }
-                        } else {
-                            parse_mod_zip(&path, mtime, size_bytes)
-                        };
-
-                        mod_info.category = normalize_category(&mod_info.category);
-                        mod_info.size_str = format_size(size_bytes);
-
-                        new_cache.insert(filename.to_string(), mod_info.clone());
-                        self.all_mods.push(mod_info);
-                    }
+                let Some(filename) = path.file_name().and_then(|n| n.to_str()) else { continue; };
+                if filesystem::deployment::validate_name(filename).is_err() { continue; }
+                let Ok(meta) = fs::symlink_metadata(&path) else { continue; };
+                if !platform::files::is_plain_file(&meta) { continue; }
+                let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()).unwrap_or(0);
+                match parse_mod_zip(&path, mtime, meta.len()) {
+                    Ok(m) => self.all_mods.push(m),
+                    Err(e) => eprintln!("Skipping invalid archive {filename:?}: {e:?}"),
                 }
             }
         }
-
-        let _ = fs::write(CACHE_FILE, serde_json::to_string(&new_cache).unwrap_or_default());
         self.all_mods.sort_by_key(|a| a.filename.to_lowercase());
-        println!("Found {} mods in storage (cache saved to {})", self.all_mods.len(), CACHE_FILE);
+        self.recalculate_conflicts();
+        self.start_previews();
+        println!("Found {} valid mods in storage", self.all_mods.len());
+    }
+
+    fn start_previews(&mut self) {
+        if self.preview_worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.preview_pending = true;
+            return;
+        }
+        if let Some(worker) = self.preview_worker.take() {
+            let _ = worker.join(); // already finished
+        }
+        self.preview_pending = false;
+        if self.all_mods.is_empty() { return; }
+        let Ok(dir) = platform::files::preview_tempdir() else { return; };
+        let dir = std::sync::Arc::new(dir);
+        let worker_dir = dir.clone();
+        let jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
+        let storage = PathBuf::from(&self.config.storage_path);
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let worker = std::thread::Builder::new().name("beamforge-previews".into()).spawn(move || {
+            for (index, filename) in jobs.into_iter().enumerate() {
+                let source = storage.join(&filename);
+                let base = worker_dir.path().join(format!("mod-{index}"));
+                let result = mods::extract_zip_preview(&source, &base)
+                    .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                if tx.send((filename, result)).is_err() { break; }
+            }
+        });
+        if let Ok(worker) = worker {
+            self.mod_preview_dir = Some(dir);
+            self.preview_rx = Some(rx);
+            self.preview_worker = Some(worker);
+        }
+    }
+
+    fn poll_previews(&mut self) -> bool {
+        if self.preview_pending && self.preview_worker.as_ref().is_none_or(|w| w.is_finished()) {
+            self.start_previews();
+        }
+        let mut changed = false;
+        let mut done = false;
+        if let Some(rx) = &self.preview_rx {
+            for _ in 0..16 {
+                match rx.try_recv() {
+                    Ok((name, path)) => {
+                        if let Some(m) = self.all_mods.iter_mut().find(|m| m.filename == name) {
+                            m.preview_file = path;
+                            self.image_cache.remove(&name);
+                            changed = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { done = true; break; }
+                }
+            }
+        }
+        if done { self.preview_rx = None; }
+        changed
     }
 
     fn scan_presets(&mut self) {
@@ -526,8 +292,8 @@ impl AppState {
             if !self.mod_files_cache.contains_key(mod_name) {
                 let zip_path = storage.join(mod_name);
                 let mut list = Vec::new();
-                if let Ok(file) = fs::File::open(&zip_path) {
-                    if let Ok(mut archive) = zip::ZipArchive::new(file) {
+                if filesystem::deployment::validate_name(mod_name).is_ok() {
+                    if let Ok(mut archive) = mods::archive::open(&zip_path) {
                         for i in 0..archive.len() {
                             if let Ok(entry) = archive.by_index(i) {
                                 if let Ok(name) = entry.name() {
@@ -541,10 +307,6 @@ impl AppState {
                                             && lower != "preview.jpg"
                                             && !lower.ends_with(".txt")
                                             && !lower.ends_with(".md")
-                                            && !lower.starts_with("vehicles/common/")
-                                            && !lower.starts_with("levels/common/")
-                                            && !lower.starts_with("art/")
-                                            && !lower.starts_with("ui/")
                                         {
                                             list.push(name.to_string());
                                         }
@@ -672,6 +434,13 @@ impl AppState {
         if self.profile_load_failed {
             return Err("Select a valid profile before applying mods".into());
         }
+        for name in &self.active_mods {
+            filesystem::deployment::validate_name(name)?;
+            if !self.all_mods.iter().any(|m| &m.filename == name) {
+                return Err(format!("Selected archive is missing or invalid: {name}"));
+            }
+            mods::archive::open(&Path::new(&self.config.storage_path).join(name))?;
+        }
         filesystem::deployment::apply(
             Path::new(&self.config.storage_path),
             Path::new(&self.config.target_path),
@@ -706,7 +475,7 @@ impl AppState {
         let sub = &self.sub_filter;
 
         let total = self.all_mods.len();
-        let active = self.active_mods.len();
+        let active = self.all_mods.iter().filter(|m| self.active_mods.contains(&m.filename)).count();
         let inactive = total.saturating_sub(active);
 
         let total_active_bytes: u64 = self
@@ -808,14 +577,6 @@ impl AppState {
         self.mod_files_cache.remove(&safe_filename);
         self.recalculate_conflicts();
 
-        // Update cache
-        let mut cache: HashMap<String, ModMeta> = fs::read_to_string(CACHE_FILE)
-            .ok()
-            .and_then(|data| serde_json::from_str(&data).ok())
-            .unwrap_or_default();
-        cache.remove(&safe_filename);
-        let _ = fs::write(CACHE_FILE, serde_json::to_string(&cache).unwrap_or_default());
-
         Ok(())
     }
 }
@@ -837,7 +598,7 @@ fn show_toast(ui_weak: &slint::Weak<AppWindow>, text: String, is_error: bool) {
 
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    // Keep the owner outside AppState, whose legacy preview timer may retain an Rc.
+    // Keep the owner alive for the application session.
     let map_previews = platform::files::preview_tempdir()
         .map_err(|e| eprintln!("Cannot create map preview directory: {e}"))
         .ok();
@@ -860,7 +621,6 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     state.borrow_mut().sync_ui(&ui);
-    start_background_preview_extraction(ui.as_weak(), state.clone());
 
     // Background timer to poll server process state and stream logs
     let timer = slint::Timer::default();
@@ -872,6 +632,7 @@ fn main() -> Result<(), slint::PlatformError> {
             std::time::Duration::from_millis(250),
             move || {
                 let mut st = state.borrow_mut();
+                let previews_changed = st.poll_previews();
                 let new_lines = st.server.poll();
                 let running = st.is_server_running();
                 let logs_updated = !new_lines.is_empty();
@@ -880,6 +641,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
 
                 if let Some(ui) = ui_weak.upgrade() {
+                    if previews_changed {
+                        st.sync_mods_ui(&ui);
+                        if st.show_server_config {
+                            let items = st.get_map_items();
+                            if let Some(m) = items.iter().find(|item| item.path == ui.get_cfg_map()) {
+                                ui.set_preview_map_img(m.preview.clone());
+                            }
+                            ui.set_map_items(ModelRc::new(VecModel::from(items)));
+                        }
+                    }
                     if ui.get_server_running() != running {
                         ui.set_server_running(running);
                     }
@@ -1263,10 +1034,18 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             st.show_server_config = !st.show_server_config;
             if st.show_server_config {
-                let bin = PathBuf::from(&st.config.server_bin_path);
-                let dir = bin.parent().unwrap_or(Path::new("."));
-                let cfg_file = dir.join("ServerConfig.toml");
-                let data = load_server_config_toml(&cfg_file);
+                let loaded = config::server_config_path(Path::new(&st.config.server_bin_path))
+                    .and_then(|path| load_server_config_toml(&path));
+                let (edit, data) = match loaded {
+                    Ok(value) => value,
+                    Err(e) => {
+                        st.show_server_config = false;
+                        st.server_config_edit = None;
+                        show_toast(&ui_weak, e, true);
+                        return;
+                    }
+                };
+                st.server_config_edit = Some(edit);
                 let map_items = st.get_map_items();
 
                 if let Some(ui) = ui_weak.upgrade() {
@@ -1284,18 +1063,21 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_preview_map_title(m.title.clone());
                         ui.set_preview_map_badge(m.badge.clone());
                         ui.set_preview_map_path(m.path.clone());
-                    } else if let Some(m) = map_items.first() {
-                        ui.set_preview_map_img(m.preview.clone());
-                        ui.set_preview_map_title(m.title.clone());
-                        ui.set_preview_map_badge(m.badge.clone());
-                        ui.set_preview_map_path(m.path.clone());
+                    } else {
+                        ui.set_preview_map_img(slint::Image::default());
+                        ui.set_preview_map_title("Unknown map".into());
+                        ui.set_preview_map_badge("".into());
+                        ui.set_preview_map_path(data.map.into());
                     }
 
                     ui.set_map_items(ModelRc::new(VecModel::from(map_items)));
                     ui.set_show_server_config(true);
                 }
-            } else if let Some(ui) = ui_weak.upgrade() {
-                ui.set_show_server_config(false);
+            } else {
+                st.server_config_edit = None;
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_show_server_config(false);
+                }
             }
         });
     }
@@ -1324,16 +1106,29 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         let ui_weak = ui.as_weak();
         ui.on_save_server_config(move |name, desc, map, max_p, max_c, port, priv_srv, auth| {
-            let st = state.borrow();
-            let bin = PathBuf::from(&st.config.server_bin_path);
-            let dir = bin.parent().unwrap_or(Path::new("."));
-            let cfg_file = dir.join("ServerConfig.toml");
-
-            match save_server_config_toml(&cfg_file, &name, &desc, &map, &max_p, &max_c, &port, priv_srv, &auth) {
+            let mut st = state.borrow_mut();
+            if let Err(e) = st.ensure_server_idle() {
+                show_toast(&ui_weak, e, true);
+                return;
+            }
+            let data = config::ServerConfigData {
+                name: name.to_string(), description: desc.to_string(), map: map.to_string(),
+                max_players: max_p.to_string(), max_cars: max_c.to_string(), port: port.to_string(),
+                private: priv_srv, auth_key: auth.to_string(),
+            };
+            let result = st.server_config_edit.as_ref().ok_or_else(|| "Reopen the server config editor".to_string())
+                .and_then(|edit| {
+                    let current = config::server_config_path(Path::new(&st.config.server_bin_path))?;
+                    if !edit.is_for(&current) { return Err("Server path changed; reopen the editor".into()); }
+                    save_server_config_toml(edit, &data)
+                });
+            match result {
                 Ok(_) => {
                     if let Some(ui) = ui_weak.upgrade() {
                         ui.set_show_server_config(false);
                     }
+                    st.show_server_config = false;
+                    st.server_config_edit = None;
                     show_toast(&ui_weak, "ServerConfig.toml saved successfully!".into(), false);
                 }
                 Err(e) => {
@@ -1349,11 +1144,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         ui.on_open_server_config(move || {
             let st = state.borrow();
-            let bin = PathBuf::from(&st.config.server_bin_path);
-            let dir = bin.parent().unwrap_or(Path::new("."));
-            let cfg = dir.join("ServerConfig.toml");
-            let path = if cfg.exists() { cfg.as_path() } else { dir };
-            if let Err(e) = platform::open_path(path) { show_toast(&ui_weak, e, true); }
+            let result = config::server_config_path(Path::new(&st.config.server_bin_path)).and_then(|cfg| {
+                match fs::symlink_metadata(&cfg) {
+                    Ok(m) if platform::files::is_plain_file(&m) => platform::open_path(&cfg),
+                    Ok(_) => Err("Server config is not a regular file".into()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => platform::open_path(cfg.parent().ok_or("Missing server directory")?),
+                    Err(_) => Err("Cannot inspect server config".into()),
+                }
+            });
+            if let Err(e) = result { show_toast(&ui_weak, e, true); }
         });
     }
 
