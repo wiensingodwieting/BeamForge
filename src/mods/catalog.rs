@@ -79,9 +79,22 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
     Ok(catalog)
 }
 
+// Bound displayed text separately from index memory. Control characters in untrusted
+// resource names must not change the inspector's line structure.
+fn display_fragment(s: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let mut chars = s.chars();
+    let mut text: String = chars.by_ref().take(MAX_CHARS)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect();
+    if chars.next().is_some() { text.push('…'); }
+    text
+}
+
+const MAX_CONFLICT_EXAMPLES: usize = 6;
+
 pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &AtomicBool) -> Result<HashMap<String, String>, String> {
     // Borrow indexed paths rather than copying their strings. Count distinct shared paths,
-    // and store only one representative per affected mod, not a quadratic list of pairs.
+    // and store a bounded sample per affected mod, not a quadratic list of pairs.
     let mut owners: HashMap<&str, (&str, Option<&str>, usize)> = HashMap::new();
     let mut names: Vec<_> = selected.iter().map(String::as_str).collect();
     names.sort_unstable();
@@ -101,21 +114,26 @@ pub(crate) fn conflicts(index: &Index, selected: &HashSet<String>, cancel: &Atom
         cancelled(cancel)?;
         if let Some(paths) = index.get(name) {
             let mut count = 0usize;
-            let mut example = None;
+            let mut examples = Vec::new();
             for path in paths {
                 cancelled(cancel)?;
                 if let Some(&(first, second, n)) = owners.get(path.as_str()) {
                     if n > 1 {
                         count += 1;
-                        if example.is_none() {
+                        if examples.len() < MAX_CONFLICT_EXAMPLES {
                             let other = if first == name { second.unwrap_or(first) } else { first };
-                            example = Some((other, path.as_str()));
+                            let more = if n > 2 { format!(" (+{} other selected archives)", n - 2) } else { String::new() };
+                            examples.push(format!("{}\n  {}{more}", display_fragment(path), display_fragment(other)));
                         }
                     }
                 }
             }
-            if let Some((other, example)) = example {
-                result.insert(name.to_owned(), format!("{count} shared resource path(s); overlaps with {other}: {example}"));
+            if count > 0 {
+                let mut summary = format!("{count} shared resource path(s).\nExamples (path / other archive):\n\n{}", examples.join("\n\n"));
+                if count > examples.len() {
+                    summary.push_str(&format!("\n\n{} more shared paths not shown.", count - examples.len()));
+                }
+                result.insert(name.to_owned(), summary);
             }
         }
     }
@@ -148,6 +166,28 @@ mod tests {
         assert_eq!(result.len(), 3);
         assert!(result.values().all(|v| v.starts_with("1 shared")));
         assert!(conflicts(&index, &HashSet::from(["a".into()]), &cancel).unwrap().is_empty());
+    }
+    #[test]
+    fn overlap_examples_are_bounded_and_report_omissions() {
+        let paths: Vec<_> = (0..9).map(|n| format!("art/{n}.dds")).collect();
+        let index = Index::from([("a.zip".into(), paths.clone()), ("b.zip".into(), paths.clone()), ("c.zip".into(), paths)]);
+        let selected = HashSet::from(["a.zip".into(), "b.zip".into(), "c.zip".into()]);
+        let result = conflicts(&index, &selected, &AtomicBool::new(false)).unwrap();
+        let report = &result["a.zip"];
+        assert!(report.starts_with("9 shared"));
+        assert!(report.contains("3 more shared paths not shown"));
+        assert!(report.contains("(+1 other selected archives)"));
+        assert_eq!(report.matches(".dds").count(), MAX_CONFLICT_EXAMPLES);
+        assert!(!report.contains("a.zip"));
+    }
+
+    #[test]
+    fn overlap_display_bounds_unicode_and_control_characters() {
+        let input = format!("line\n{}", "車".repeat(200));
+        let rendered = display_fragment(&input);
+        assert_eq!(rendered.chars().count(), 161);
+        assert!(!rendered.contains('\n'));
+        assert!(rendered.ends_with('…'));
     }
     #[test]
     fn cancellation_and_missing_storage_fail_explicitly() {

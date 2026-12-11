@@ -663,14 +663,6 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Show conflict details toast (Feature 3)
-    {
-        let ui_weak = ui.as_weak();
-        ui.on_show_conflict_details(move |name, desc| {
-            show_toast(&ui_weak, format!("Conflict in '{}': {}", name, desc), true);
-        });
-    }
-
     // Toggle settings modal
     {
         let state = state.clone();

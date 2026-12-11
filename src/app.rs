@@ -10,6 +10,12 @@ fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, st
     (page, pages, start..start.saturating_add(size).min(total))
 }
 
+// Inspect by the archive's exact identity, never its display title or row number.
+fn inspected_on_page<'a>(rows: &'a [ModItem], name: &str) -> Option<&'a ModItem> {
+    if name.is_empty() { return None; }
+    rows.iter().find(|item| item.name.as_str() == name)
+}
+
 pub(crate) fn matches_filter(m: &ModMeta, selected: &HashSet<String>, query: &str, cat: &str, sub: &str) -> bool {
     (cat == "All" || m.category == cat)
         && (query.is_empty() || [&m.filename, &m.title, &m.category, &m.author].iter().any(|s| s.to_lowercase().contains(query)))
@@ -580,6 +586,19 @@ impl AppState {
             })
             .collect();
 
+        // The inspector is a snapshot of the same page model, not an independent selection.
+        // Rebind it after preview, selection and conflict updates; clear it on a page/filter
+        // change that removes its archive, or while a new storage is being indexed.
+        let inspected = if self.catalog_ready && ui.get_inspector_open() {
+            let previous = ui.get_inspected_mod();
+            inspected_on_page(&filtered, previous.name.as_str()).cloned()
+        } else { None };
+        if let Some(item) = inspected {
+            ui.set_inspected_mod(item);
+        } else {
+            ui.set_inspector_open(false);
+            ui.set_inspected_mod(ModItem::default());
+        }
         ui.set_mods(ModelRc::new(VecModel::from(filtered)));
     }
 
@@ -615,6 +634,18 @@ mod tests {
         assert_eq!(page_bounds(160, 0, 64), (0, 3, 0..64));
         assert_eq!(page_bounds(160, 1, 64), (1, 3, 64..128));
         assert_eq!(page_bounds(160, 99, 64), (2, 3, 128..160));
+    }
+    #[test]
+    fn inspector_tracks_exact_archive_and_latest_snapshot() {
+        let old = ModItem { name: "a.zip".into(), title: "Same title".into(), checked: false, ..Default::default() };
+        let updated = ModItem { checked: true, conflict_desc: "new overlap".into(), ..old.clone() };
+        let other = ModItem { name: "b.zip".into(), title: old.title.clone(), ..Default::default() };
+        let page = [other.clone(), updated];
+        let inspected = inspected_on_page(&page, old.name.as_str()).unwrap();
+        assert!(inspected.checked);
+        assert_eq!(inspected.conflict_desc.as_str(), "new overlap");
+        assert!(inspected_on_page(&[other], old.name.as_str()).is_none());
+        assert!(inspected_on_page(&page, "").is_none());
     }
     #[test]
     fn bulk_and_display_filters_agree_on_selection_and_search() {

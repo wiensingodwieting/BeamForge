@@ -1,0 +1,330 @@
+import { ScrollView, ListView } from "std-widgets.slint";
+import { ModItem } from "../models.slint";
+import { CustomCheckbox, ActionButton } from "controls.slint";
+
+// The only image displayed here is the backend-provided original preview.
+// The neutral category glyph is intentionally not a simulated vehicle image.
+component ModPreview inherits Rectangle {
+    in property <ModItem> item;
+    background: #13171d;
+    min-width: 0px;
+    min-height: 0px;
+    clip: true;
+    border-radius: 4px;
+    if root.item.has_preview: Image {
+        width: 100%;
+        height: 100%;
+        source: root.item.preview;
+        image-fit: contain;
+    }
+    if !root.item.has_preview: Image {
+        width: min(36px, parent.width / 2);
+        height: min(36px, parent.height / 2);
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        source: root.item.category == "Cars" ? @image-url("../icons/car.svg") : (root.item.category == "Maps" ? @image-url("../icons/map.svg") : (root.item.category == "Wheels" ? @image-url("../icons/wheel.svg") : @image-url("../icons/document.svg")));
+        colorize: #8793a4;
+        image-fit: contain;
+    }
+}
+
+component ModCard inherits Rectangle {
+    in property <ModItem> item;
+    in property <bool> focused_item;
+    in property <bool> ready;
+    callback inspect();
+    callback toggle();
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.focused_item ? #6295e6 : (body_touch.has-hover ? #526173 : #303740);
+    background: root.focused_item ? #222f43 : #1e232a;
+    body_touch := TouchArea {
+        enabled: root.ready;
+        clicked => { root.inspect(); }
+    }
+    VerticalLayout {
+        padding: 7px;
+        spacing: 4px;
+        ModPreview {
+            item: root.item;
+            vertical-stretch: 1;
+        }
+        Text {
+            text: root.item.title == "" ? root.item.name : root.item.title;
+            color: #eef1f6;
+            font-size: 13px;
+            font-weight: 600;
+            height: 20px;
+            min-width: 0px;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.item.category + " · " + root.item.size_str;
+            color: #aeb8c6;
+            font-size: 11px;
+            height: 16px;
+            min-width: 0px;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            height: 22px;
+            spacing: 6px;
+            Text {
+                text: root.item.has_conflict ? "Overlap" : (root.item.checked ? "Selected" : "Not selected");
+                color: root.item.has_conflict ? #f5ad82 : (root.item.checked ? #a8c9f9 : #aeb8c6);
+                font-size: 11px;
+                min-width: 0px;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                CustomCheckbox {
+                    checked: root.item.checked;
+                    toggled => { if (root.ready) { root.toggle(); } }
+                }
+            }
+        }
+    }
+}
+
+component ModRow inherits Rectangle {
+    in property <ModItem> item;
+    in property <bool> focused_item;
+    in property <bool> ready;
+    in property <bool> wide;
+    callback inspect();
+    callback toggle();
+    height: 52px;
+    background: root.focused_item ? #243550 : (row_touch.has-hover ? #20262e : #181c22);
+    row_touch := TouchArea {
+        enabled: root.ready;
+        clicked => { root.inspect(); }
+    }
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            CustomCheckbox {
+                checked: root.item.checked;
+                toggled => { if (root.ready) { root.toggle(); } }
+            }
+        }
+        ModPreview { item: root.item; width: 62px; }
+        VerticalLayout {
+            spacing: 1px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title == "" ? root.item.name : root.item.title;
+                color: #eef1f6;
+                font-size: 13px;
+                font-weight: 600;
+                min-width: 0px;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.name;
+                color: #aab4c2;
+                font-size: 10px;
+                min-width: 0px;
+                overflow: elide;
+            }
+        }
+        if root.wide: Text {
+            text: root.item.category;
+            width: 68px;
+            color: #aeb8c6;
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.size_str;
+            color: #aeb8c6;
+            width: 58px;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+        Text {
+            text: root.item.has_conflict ? "Overlap" : (root.item.checked ? "Selected" : "—");
+            color: root.item.has_conflict ? #f5ad82 : #a8c9f9;
+            width: 58px;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #2b3038; }
+}
+
+export component ModLibrary inherits Rectangle {
+    in property <[ModItem]> items;
+    in property <bool> grid_view: true;
+    in property <bool> ready;
+    in property <string> inspected_name;
+    callback inspect(ModItem);
+    callback toggle(string, bool);
+    min-width: 280px;
+    min-height: 100px;
+    background: #14181e;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: #2d333d;
+    clip: true;
+    // Reserve room for the scroll bar. The page is limited to 64 items by Rust.
+    private property <length> grid_width: max(1px, root.width - 22px);
+    private property <int> columns: max(1, min(6, floor(root.grid_width / 182px)));
+    private property <length> card_width: (root.grid_width - (root.columns + 1) * 8px) / root.columns;
+    private property <length> card_height: 196px;
+    if root.items.length == 0: Text {
+        text: root.ready ? "No mods match the current filters.\nTry a different category or search." : "Library unavailable or scanning.\nSee the status below.";
+        color: #aeb8c6;
+        font-size: 13px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    if root.grid_view && root.items.length > 0: ScrollView {
+        width: 100%;
+        height: 100%;
+        content-width: root.grid_width;
+        content-height: max(self.height, ceil(root.items.length / root.columns) * (root.card_height + 8px) + 8px);
+        for entry[i] in root.items: ModCard {
+            item: entry;
+            ready: root.ready;
+            focused_item: root.inspected_name == entry.name;
+            width: root.card_width;
+            height: root.card_height;
+            x: 8px + mod(i, root.columns) * (root.card_width + 8px);
+            y: 8px + floor(i / root.columns) * (root.card_height + 8px);
+            inspect => { root.inspect(entry); }
+            toggle => { root.toggle(entry.name, !entry.checked); }
+        }
+    }
+    if !root.grid_view && root.items.length > 0: VerticalLayout {
+        spacing: 0px;
+        Rectangle {
+            height: 30px;
+            background: #232932;
+            HorizontalLayout {
+                padding-left: 96px;
+                padding-right: 24px;
+                spacing: 8px;
+                Text { text: "MOD / ARCHIVE"; color: #aeb8c6; font-size: 10px; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                if root.width >= 520px: Text { text: "TYPE"; color: #aeb8c6; font-size: 10px; width: 68px; vertical-alignment: center; }
+                Text { text: "SIZE"; color: #aeb8c6; font-size: 10px; width: 58px; horizontal-alignment: right; vertical-alignment: center; }
+                Text { text: "STATUS"; color: #aeb8c6; font-size: 10px; width: 58px; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+        ListView {
+            vertical-stretch: 1;
+            for entry in root.items: ModRow {
+                width: parent.width;
+                item: entry;
+                ready: root.ready;
+                wide: root.width >= 520px;
+                focused_item: root.inspected_name == entry.name;
+                inspect => { root.inspect(entry); }
+                toggle => { root.toggle(entry.name, !entry.checked); }
+            }
+        }
+    }
+}
+
+export component ModInspector inherits Rectangle {
+    in property <ModItem> item;
+    in property <bool> ready;
+    in property <bool> conflicts_ready;
+    in property <bool> can_delete;
+    callback close_requested();
+    callback toggle(string, bool);
+    callback reveal(string);
+    callback remove(string);
+    background: #1b2027;
+    border-width: 1px;
+    border-color: #303740;
+    border-radius: 5px;
+    clip: true;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 6px;
+            Text {
+                text: "Mod details";
+                color: #e4eaf2;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            ActionButton {
+                text: "Close";
+                clicked => { root.close_requested(); }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: max(1px, self.width - 16px);
+            VerticalLayout {
+                width: max(1px, root.width - 36px);
+                spacing: 8px;
+                ModPreview { item: root.item; height: 144px; }
+                Text {
+                    text: root.item.title == "" ? root.item.name : root.item.title;
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: #eef1f6;
+                    wrap: char-wrap;
+                }
+                Text {
+                    text: root.item.category + " · " + root.item.size_str;
+                    font-size: 12px;
+                    color: #b5c0d0;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: #343b45; }
+                Text { text: "Archive"; color: #aeb8c6; font-size: 11px; }
+                Text { text: root.item.name; color: #e4eaf2; font-size: 12px; wrap: char-wrap; }
+                Text { text: "Author"; color: #aeb8c6; font-size: 11px; }
+                Text { text: root.item.author == "" ? "Not specified" : root.item.author; color: #e4eaf2; font-size: 12px; wrap: char-wrap; }
+                Rectangle { height: 1px; background: #343b45; }
+                ActionButton {
+                    text: root.item.checked ? "Remove from selection" : "Add to selection";
+                    is_primary: !root.item.checked;
+                    action_enabled: root.ready;
+                    clicked => { root.toggle(root.item.name, !root.item.checked); }
+                }
+                ActionButton {
+                    text: "Show archive in folder";
+                    action_enabled: root.ready;
+                    has_icon: true;
+                    icon: @image-url("../icons/folder.svg");
+                    clicked => { root.reveal(root.item.name); }
+                }
+                Rectangle { height: 1px; background: #343b45; }
+                Text { text: "Resource overlaps"; color: #e4eaf2; font-size: 14px; font-weight: 600; }
+                Text {
+                    text: !root.conflicts_ready ? "Analysis pending or unavailable." : (!root.item.checked ? "This archive is not in the selection. Select it to check overlaps." : (root.item.has_conflict ? root.item.conflict_desc : "No indexed overlaps in the current selection."));
+                    color: root.conflicts_ready && root.item.has_conflict ? #f5ad82 : #aeb8c6;
+                    font-size: 12px;
+                    wrap: char-wrap;
+                }
+                Rectangle { height: 1px; background: #343b45; }
+                ActionButton {
+                    text: "Delete archive…";
+                    has_icon: true;
+                    icon: @image-url("../icons/trash.svg");
+                    action_enabled: root.can_delete;
+                    clicked => { root.remove(root.item.name); }
+                }
+            }
+        }
+    }
+}

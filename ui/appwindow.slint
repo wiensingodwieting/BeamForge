@@ -1,18 +1,10 @@
 import "./fonts/Inter.ttf";
 import { Button, LineEdit, ScrollView, ListView } from "std-widgets.slint";
 
-export struct ModItem {
-    name: string,
-    title: string,
-    category: string,
-    author: string,
-    size_str: string,
-    checked: bool,
-    has_preview: bool,
-    preview: image,
-    has_conflict: bool,
-    conflict_desc: string,
-}
+import { ModItem } from "models.slint";
+export { ModItem } from "models.slint";
+import { CustomCheckbox, ActionButton } from "components/controls.slint";
+import { ModLibrary, ModInspector } from "components/mod-library.slint";
 
 export struct PresetItem {
     name: string,
@@ -24,41 +16,6 @@ export struct MapItem {
     path: string,
     badge: string,
     preview: image,
-}
-
-// Custom checkbox with check/cross mark
-component CustomCheckbox {
-    in property <bool> checked: false;
-    callback toggled();
-
-    width: 18px;
-    height: 18px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-
-    Rectangle {
-        width: 100%;
-        height: 100%;
-        border-radius: 4px;
-        border-width: 1.5px;
-        border-color: root.checked ? #4b5563 : #374151;
-        background: root.checked ? #1f222a : transparent;
-
-        TouchArea {
-            clicked => {
-                root.toggled();
-            }
-        }
-
-        if root.checked: Image {
-            source: @image-url("icons/cross.svg");
-            width: 9px;
-            height: 9px;
-            colorize: #9ca3af;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
 }
 
 // Category filter tabs (All, Cars, Maps, Wheels, Other)
@@ -120,54 +77,6 @@ component SubFilterTab {
                 height: 2px;
                 background: root.is_active ? #3b82f6 : transparent;
                 border-radius: 1px;
-            }
-        }
-    }
-}
-
-// Action button with optional leading icon
-component ActionButton {
-    in property <string> text;
-    in property <image> icon;
-    in property <bool> has_icon: false;
-    in property <bool> is_primary: false;
-    in property <bool> action_enabled: true;
-    callback clicked();
-
-    Rectangle {
-        height: 30px;
-        background: root.is_primary ? (touch.has-hover ? #36579c : #2d4982) : (touch.has-hover ? #25272e : #1e2025);
-        border-width: root.is_primary ? 0px : 1px;
-        border-color: #2b2d35;
-        border-radius: 6px;
-
-        touch := TouchArea {
-            enabled: root.action_enabled;
-            clicked => { root.clicked(); }
-        }
-
-        HorizontalLayout {
-            padding-left: root.is_primary ? 16px : 12px;
-            padding-right: root.is_primary ? 16px : 12px;
-            spacing: 6px;
-            alignment: center;
-
-            if root.has_icon: VerticalLayout {
-                alignment: center;
-                Image {
-                    source: root.icon;
-                    width: 14px;
-                    height: 14px;
-                    colorize: root.is_primary ? #ffffff : (touch.has-hover ? #ffffff : #9ca3af);
-                }
-            }
-
-            Text {
-                text: root.text;
-                color: !root.action_enabled ? #6b7280 : (root.is_primary ? #ffffff : (touch.has-hover ? #f3f4f6 : #d1d5db));
-                font-size: 12px;
-                font-weight: root.is_primary ? 600 : 500;
-                vertical-alignment: center;
             }
         }
     }
@@ -274,8 +183,8 @@ component SearchInput {
 export component AppWindow inherits Window {
     title: "BeamForge";
     icon: @image-url("icons/beamforge.svg");
-    preferred-width: 1080px;
-    preferred-height: 720px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
     min-width: 900px;
     min-height: 560px;
     background: #141517;
@@ -288,6 +197,9 @@ export component AppWindow inherits Window {
     in-out property <string> current_preset: "";
     in-out property <[PresetItem]> presets;
     in-out property <[ModItem]> mods;
+    in-out property <bool> grid_view: true;
+    in-out property <bool> inspector_open: false;
+    in-out property <ModItem> inspected_mod;
     in-out property <string> catalog_status: "Scanning mod library…";
     in-out property <bool> catalog_ready: false;
     in-out property <bool> conflicts_ready: false;
@@ -351,7 +263,6 @@ export component AppWindow inherits Window {
     callback open_mod_file(string);
     callback request_delete_mod(string);
     callback confirm_delete_mod(string);
-    callback show_conflict_details(string, string);
     callback pick_storage();
     callback pick_target();
     callback pick_server_bin();
@@ -362,50 +273,37 @@ export component AppWindow inherits Window {
         padding: 0px;
         spacing: 0px;
 
-        // Header bar
+        // Identity and global settings; original BeamForge asset.
         Rectangle {
-            height: 38px;
-            background: #141517;
-
+            height: 52px;
+            background: #14171c;
             HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-
-                // Settings gear
-                Rectangle {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 10px;
+                Image {
+                    source: @image-url("icons/beamforge.svg");
                     width: 28px;
                     height: 28px;
                     y: (parent.height - self.height) / 2;
-                    background: transparent;
-
-                    gear_touch := TouchArea {
-                        clicked => { root.toggle_settings(); }
-                    }
-
-                    Image {
-                        source: @image-url("icons/gear.svg");
-                        width: 17px;
-                        height: 17px;
-                        colorize: gear_touch.has-hover ? #ffffff : #71717a;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
+                    image-fit: contain;
                 }
-
                 Text {
                     text: "BeamForge";
-                    color: #d1d5db;
-                    font-size: 13px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
+                    color: #eef1f6;
+                    font-size: 19px;
+                    font-weight: 700;
                     vertical-alignment: center;
-                    horizontal-stretch: 1;
                 }
-
-                // Balance spacer
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    alignment: center;
+                    ActionButton {
+                        text: "Settings";
+                        has_icon: true;
+                        icon: @image-url("icons/gear.svg");
+                        clicked => { root.toggle_settings(); }
+                    }
                 }
             }
         }
@@ -454,7 +352,8 @@ export component AppWindow inherits Window {
 
             // Sidebar: Profiles & Server control
             Rectangle {
-                width: 260px;
+                // Keep layout constraints independent of the Window width.
+                width: 224px;
                 background: #18191d;
                 border-radius: 8px;
                 border-width: 1px;
@@ -730,114 +629,74 @@ export component AppWindow inherits Window {
                 }
             }
 
-            // Mod explorer panel
+            // Mod library: one source model, two views, one optional inspector.
             Rectangle {
-                background: #18191d;
-                border-radius: 8px;
+                background: #181b20;
+                border-radius: 6px;
                 border-width: 1px;
-                border-color: #25272e;
+                border-color: #2a2e36;
                 horizontal-stretch: 1;
-
                 VerticalLayout {
-                    padding: 16px;
-                    spacing: 16px;
-
-                    SearchInput {
-                        placeholder: "Search mods";
-                        edited(query) => {
-                            root.search_changed(query);
-                        }
-                    }
-
-                    // Categories
-                    VerticalLayout {
-                        spacing: 0px;
-                        vertical-stretch: 0;
-
-                        HorizontalLayout {
-                            spacing: 24px;
-                            alignment: start;
-
-                            CategoryTab {
-                                text: "All";
-                                is_active: root.active_category == "All";
-                                clicked => { root.filter_category("All"); }
-                            }
-                            CategoryTab {
-                                text: "Cars";
-                                is_active: root.active_category == "Cars";
-                                clicked => { root.filter_category("Cars"); }
-                            }
-                            CategoryTab {
-                                text: "Maps";
-                                is_active: root.active_category == "Maps";
-                                clicked => { root.filter_category("Maps"); }
-                            }
-                            CategoryTab {
-                                text: "Wheels";
-                                is_active: root.active_category == "Wheels";
-                                clicked => { root.filter_category("Wheels"); }
-                            }
-                            CategoryTab {
-                                text: "Other";
-                                is_active: root.active_category == "Other";
-                                clicked => { root.filter_category("Other"); }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 1px;
-                            background: #25272e;
-                        }
-                    }
-
-                    // Stats & actions
+                    padding: 12px;
+                    spacing: 8px;
                     HorizontalLayout {
-                        spacing: 8px;
-                        vertical-stretch: 0;
-
+                        spacing: 6px;
                         Text {
-                            text: "Selected: " + root.active_count + " of " + root.total_count + " • Total: " + root.total_size_str;
-                            color: #9ca3af;
-                            font-size: 12px;
-                            font-weight: 500;
+                            text: "Mods";
+                            font-size: 22px;
+                            font-weight: 700;
+                            color: #edf1f6;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
-
-                        if root.conflict_count > 0: Rectangle {
-                            height: 30px;
-                            border-radius: 6px;
-                            background: #7f1d1d40;
-                            border-width: 1px;
-                            border-color: #ef4444;
-
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 6px;
-                                alignment: center;
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    Image {
-                                        source: @image-url("icons/alert.svg");
-                                        width: 13px;
-                                        height: 13px;
-                                        colorize: #f87171;
-                                    }
-                                }
-
-                                Text {
-                                    text: root.conflict_count + (root.conflict_count == 1 ? " Conflict Detected" : " Conflicts Detected");
-                                    color: #f87171;
-                                    font-size: 11px;
-                                    font-weight: 600;
-                                    vertical-alignment: center;
-                                }
-                            }
+                        ActionButton {
+                            text: "Grid";
+                            has_icon: true;
+                            icon: @image-url("icons/grid.svg");
+                            is_primary: root.grid_view;
+                            clicked => { root.grid_view = true; }
                         }
-
+                        ActionButton {
+                            text: "List";
+                            has_icon: true;
+                            icon: @image-url("icons/list.svg");
+                            is_primary: !root.grid_view;
+                            clicked => { root.grid_view = false; }
+                        }
+                    }
+                    SearchInput {
+                        placeholder: "Search mods by name, archive or author";
+                        edited(query) => { root.search_changed(query); }
+                    }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        alignment: start;
+                        for cat in ["All", "Cars", "Maps", "Wheels", "Other"]: CategoryTab {
+                            text: cat;
+                            is_active: root.active_category == cat;
+                            clicked => { root.filter_category(cat); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.active_count + " / " + root.total_count + " selected   ·   " + root.total_size_str;
+                            color: #aeb8c6;
+                            font-size: 12px;
+                            overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        if root.conflict_count > 0: Text {
+                            text: root.conflict_count + " mods with overlaps";
+                            color: #f5ad82;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
                         ActionButton {
                             text: "Select all";
                             action_enabled: root.catalog_ready;
@@ -848,6 +707,7 @@ export component AppWindow inherits Window {
                             action_enabled: root.catalog_ready;
                             clicked => { root.deselect_all(); }
                         }
+                        Rectangle { horizontal-stretch: 1; }
                         ActionButton {
                             text: "Refresh";
                             has_icon: true;
@@ -856,52 +716,66 @@ export component AppWindow inherits Window {
                         }
                         ActionButton {
                             text: "Apply";
-                            action_enabled: root.catalog_ready && root.conflicts_ready && !root.server_running;
                             is_primary: true;
+                            action_enabled: root.catalog_ready && root.conflicts_ready && !root.server_running;
                             clicked => { root.apply_mods(); }
                         }
                     }
-
-                    // Sub-filter tabs
-                    VerticalLayout {
-                        spacing: 0px;
-                        vertical-stretch: 0;
-
-                        HorizontalLayout {
-                            spacing: 20px;
-                            alignment: start;
-
-                            SubFilterTab {
-                                text: "All (" + root.total_count + ")";
-                                is_active: root.sub_filter == "all";
-                                clicked => { root.filter_sub("all"); }
-                            }
-                            SubFilterTab {
-                                text: "Active (" + root.active_count + ")";
-                                is_active: root.sub_filter == "active";
-                                clicked => { root.filter_sub("active"); }
-                            }
-                            SubFilterTab {
-                                text: "Inactive (" + root.inactive_count + ")";
-                                is_active: root.sub_filter == "inactive";
-                                clicked => { root.filter_sub("inactive"); }
-                            }
+                    HorizontalLayout {
+                        spacing: 16px;
+                        alignment: start;
+                        SubFilterTab {
+                            text: "All (" + root.total_count + ")";
+                            is_active: root.sub_filter == "all";
+                            clicked => { root.filter_sub("all"); }
                         }
-
-                        Rectangle {
-                            height: 1px;
-                            background: #25272e;
+                        SubFilterTab {
+                            text: "Selected (" + root.active_count + ")";
+                            is_active: root.sub_filter == "active";
+                            clicked => { root.filter_sub("active"); }
+                        }
+                        SubFilterTab {
+                            text: "Unselected (" + root.inactive_count + ")";
+                            is_active: root.sub_filter == "inactive";
+                            clicked => { root.filter_sub("inactive"); }
                         }
                     }
-
                     HorizontalLayout {
                         spacing: 8px;
-                        vertical-stretch: 0;
+                        vertical-stretch: 1;
+                        ModLibrary {
+                            horizontal-stretch: 1;
+                            items: root.mods;
+                            grid_view: root.grid_view;
+                            ready: root.catalog_ready;
+                            inspected_name: root.inspector_open ? root.inspected_mod.name : "";
+                            inspect(item) => {
+                                root.inspected_mod = item;
+                                root.inspector_open = true;
+                            }
+                            toggle(name, checked) => { root.toggle_mod(name, checked); }
+                        }
+                        if root.inspector_open: ModInspector {
+                            // Avoid feeding Window width back into its own layout constraints.
+                            width: 280px;
+                            item: root.inspected_mod;
+                            ready: root.catalog_ready;
+                            conflicts_ready: root.conflicts_ready;
+                            can_delete: root.catalog_ready && !root.server_running;
+                            close_requested => { root.inspector_open = false; }
+                            toggle(name, checked) => { root.toggle_mod(name, checked); }
+                            reveal(name) => { root.open_mod_file(name); }
+                            remove(name) => { root.request_delete_mod(name); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
                         Text {
                             text: root.catalog_status;
-                            color: #9ca3af;
-                            font-size: 12px;
+                            color: #aeb8c6;
+                            font-size: 11px;
                             overflow: elide;
+                            min-width: 0px;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
                         }
@@ -920,224 +794,6 @@ export component AppWindow inherits Window {
                             text: "Next";
                             action_enabled: root.has_next_page;
                             clicked => { root.next_page(); }
-                        }
-                    }
-
-                    // Mod list
-                    Rectangle {
-                        background: #141517;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: #23252c;
-                        vertical-stretch: 1;
-                        clip: true;
-
-                        ListView {
-                            width: 100%;
-                            height: 100%;
-
-                            for item in root.mods: Rectangle {
-                                width: parent.width;
-                                height: 44px;
-                                background: row_touch.has-hover ? #1c1e24 : transparent;
-
-                                Rectangle {
-                                    y: parent.height - 1px;
-                                    width: 100%;
-                                    height: 1px;
-                                    background: #191b20;
-                                }
-
-                                row_touch := TouchArea {
-                                    clicked => {
-                                        root.toggle_mod(item.name, !item.checked);
-                                    }
-                                }
-
-                                HorizontalLayout {
-                                    x: 0px;
-                                    width: parent.width;
-                                    height: parent.height;
-                                    padding-left: 12px;
-                                    padding-right: 12px;
-                                    spacing: 10px;
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        mod_cb := CustomCheckbox {
-                                            checked: item.checked;
-                                            toggled => {
-                                                root.toggle_mod(item.name, !item.checked);
-                                            }
-                                        }
-                                    }
-
-                                    // Thumbnail / Category Icon preview
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 52px;
-                                            height: 34px;
-                                            border-radius: 4px;
-                                            background: #0f1013;
-                                            border-width: 1px;
-                                            border-color: #242730;
-                                            clip: true;
-
-                                            if item.has_preview: Image {
-                                                source: item.preview;
-                                                width: 100%;
-                                                height: 100%;
-                                                image-fit: cover;
-                                            }
-
-                                            if !item.has_preview: Text {
-                                                text: item.category == "Cars" ? "🚗" : (item.category == "Maps" ? "🗺" : (item.category == "Wheels" ? "🛞" : "📦"));
-                                                font-size: 13px;
-                                                horizontal-alignment: center;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-
-                                    Text {
-                                        text: item.name;
-                                        color: item.checked ? #ffffff : #e5e7eb;
-                                        font-size: 13px;
-                                        font-weight: item.checked ? 600 : 400;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        horizontal-stretch: 0;
-                                    }
-
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            background: #202228;
-                                            border-radius: 4px;
-                                            border-width: 1px;
-                                            border-color: #2b2e37;
-                                            height: 20px;
-                                            horizontal-stretch: 0;
-
-                                            HorizontalLayout {
-                                                padding-left: 7px;
-                                                padding-right: 7px;
-                                                Text {
-                                                    text: item.category;
-                                                    color: #9ca3af;
-                                                    font-size: 11px;
-                                                    font-weight: 500;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if item.has_conflict: VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            height: 20px;
-                                            border-radius: 4px;
-                                            background: #7f1d1d40;
-                                            border-width: 1px;
-                                            border-color: #ef4444;
-                                            horizontal-stretch: 0;
-
-                                            conflict_touch := TouchArea {
-                                                clicked => {
-                                                    root.show_conflict_details(item.name, item.conflict_desc);
-                                                }
-                                            }
-
-                                            HorizontalLayout {
-                                                padding-left: 6px;
-                                                padding-right: 6px;
-                                                spacing: 5px;
-                                                alignment: center;
-
-                                                VerticalLayout {
-                                                    alignment: center;
-                                                    Image {
-                                                        source: @image-url("icons/alert.svg");
-                                                        width: 11px;
-                                                        height: 11px;
-                                                        colorize: #f87171;
-                                                    }
-                                                }
-
-                                                Text {
-                                                    text: "CONFLICT";
-                                                    color: #f87171;
-                                                    font-size: 10px;
-                                                    font-weight: 700;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        horizontal-stretch: 1;
-                                    }
-
-                                    Text {
-                                        text: item.size_str;
-                                        color: #71717a;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 0;
-                                    }
-
-                                    // Open in file manager (Folder)
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 4px;
-                                            background: folder_touch.has-hover ? #ffffff15 : transparent;
-
-                                            folder_touch := TouchArea {
-                                                clicked => { root.open_mod_file(item.name); }
-                                            }
-
-                                            Image {
-                                                source: @image-url("icons/folder.svg");
-                                                width: 14px;
-                                                height: 14px;
-                                                x: (parent.width - self.width) / 2;
-                                                y: (parent.height - self.height) / 2;
-                                                colorize: folder_touch.has-hover ? #60a5fa : #6b7280;
-                                            }
-                                        }
-                                    }
-
-                                    // Delete mod from storage (Trash)
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 26px;
-                                            height: 26px;
-                                            border-radius: 4px;
-                                            background: del_touch.has-hover ? #ef444425 : transparent;
-
-                                            del_touch := TouchArea {
-                                                clicked => { root.request_delete_mod(item.name); }
-                                            }
-
-                                            Image {
-                                                source: @image-url("icons/trash.svg");
-                                                width: 14px;
-                                                height: 14px;
-                                                x: (parent.width - self.width) / 2;
-                                                y: (parent.height - self.height) / 2;
-                                                colorize: del_touch.has-hover ? #ef4444 : #6b7280;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
                     }
                 }
