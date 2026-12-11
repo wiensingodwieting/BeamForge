@@ -5,3 +5,5 @@ pub(crate) use metadata::{format_size, parse_mod_zip, ModMeta};
 pub(crate) mod archive;
 mod preview;
 pub(crate) use preview::extract_zip_preview;
+
+pub(crate) mod catalog;

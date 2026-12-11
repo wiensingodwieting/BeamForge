@@ -131,6 +131,7 @@ component ActionButton {
     in property <image> icon;
     in property <bool> has_icon: false;
     in property <bool> is_primary: false;
+    in property <bool> action_enabled: true;
     callback clicked();
 
     Rectangle {
@@ -141,6 +142,7 @@ component ActionButton {
         border-radius: 6px;
 
         touch := TouchArea {
+            enabled: root.action_enabled;
             clicked => { root.clicked(); }
         }
 
@@ -162,7 +164,7 @@ component ActionButton {
 
             Text {
                 text: root.text;
-                color: root.is_primary ? #ffffff : (touch.has-hover ? #f3f4f6 : #d1d5db);
+                color: !root.action_enabled ? #6b7280 : (root.is_primary ? #ffffff : (touch.has-hover ? #f3f4f6 : #d1d5db));
                 font-size: 12px;
                 font-weight: root.is_primary ? 600 : 500;
                 vertical-alignment: center;
@@ -286,6 +288,12 @@ export component AppWindow inherits Window {
     in-out property <string> current_preset: "";
     in-out property <[PresetItem]> presets;
     in-out property <[ModItem]> mods;
+    in-out property <string> catalog_status: "Scanning mod library…";
+    in-out property <bool> catalog_ready: false;
+    in-out property <bool> conflicts_ready: false;
+    in-out property <string> page_label: "Page 1 / 1";
+    in-out property <bool> has_previous_page: false;
+    in-out property <bool> has_next_page: false;
     in-out property <string> status_text: "";
     in-out property <bool> status_is_error: false;
     in-out property <string> active_category: "All";
@@ -329,6 +337,8 @@ export component AppWindow inherits Window {
     callback select_all();
     callback deselect_all();
     callback refresh_mods();
+    callback previous_page();
+    callback next_page();
     callback apply_mods();
     callback toggle_server();
     callback open_server_config();
@@ -700,11 +710,12 @@ export component AppWindow inherits Window {
                                     background: root.server_running ? (start_touch.has-hover ? #b91c1c : #991b1b) : (start_touch.has-hover ? #2563eb : #1d4ed8);
 
                                     start_touch := TouchArea {
+                                        enabled: root.server_running || (root.catalog_ready && root.conflicts_ready);
                                         clicked => { root.toggle_server(); }
                                     }
 
                                     Text {
-                                        text: root.server_running ? "STOP SERVER" : "START SERVER";
+                                        text: root.server_running ? "STOP SERVER" : ((root.catalog_ready && root.conflicts_ready) ? "START SERVER" : "WAIT FOR CATALOG");
                                         color: #ffffff;
                                         font-size: 11px;
                                         font-weight: 700;
@@ -829,10 +840,12 @@ export component AppWindow inherits Window {
 
                         ActionButton {
                             text: "Select all";
+                            action_enabled: root.catalog_ready;
                             clicked => { root.select_all(); }
                         }
                         ActionButton {
                             text: "Deselect all";
+                            action_enabled: root.catalog_ready;
                             clicked => { root.deselect_all(); }
                         }
                         ActionButton {
@@ -843,6 +856,7 @@ export component AppWindow inherits Window {
                         }
                         ActionButton {
                             text: "Apply";
+                            action_enabled: root.catalog_ready && root.conflicts_ready && !root.server_running;
                             is_primary: true;
                             clicked => { root.apply_mods(); }
                         }
@@ -877,6 +891,35 @@ export component AppWindow inherits Window {
                         Rectangle {
                             height: 1px;
                             background: #25272e;
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        vertical-stretch: 0;
+                        Text {
+                            text: root.catalog_status;
+                            color: #9ca3af;
+                            font-size: 12px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        ActionButton {
+                            text: "Prev";
+                            action_enabled: root.has_previous_page;
+                            clicked => { root.previous_page(); }
+                        }
+                        Text {
+                            text: root.page_label;
+                            color: #d1d5db;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        ActionButton {
+                            text: "Next";
+                            action_enabled: root.has_next_page;
+                            clicked => { root.next_page(); }
                         }
                     }
 

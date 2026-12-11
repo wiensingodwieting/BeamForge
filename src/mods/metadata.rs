@@ -51,7 +51,7 @@ pub(crate) fn normalize_category(cat: &str) -> String {
     }
 }
 
-pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> Result<ModMeta, String> {
+pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64, archive: &mut zip::ZipArchive<std::fs::File>) -> Result<ModMeta, String> {
     let filename = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
     let size_str = format_size(size_bytes);
     let mut title = String::new();
@@ -67,13 +67,12 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> Result<
     }
 
     {
-        let mut archive = archive::open(path)?;
         {
             let mut is_level = false;
             let mut is_vehicle = false;
 
             for i in 0..archive.len() {
-                if let Ok(file) = archive.by_index(i) {
+                if let Ok(file) = archive.by_index_raw(i) {
                     if let Ok(name) = file.name() {
                         if name.starts_with("levels/") {
                             is_level = true;
@@ -104,7 +103,7 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> Result<
             let mut inspected = 0;
             for i in 0..archive.len() {
                 let is_info = {
-                    if let Ok(f) = archive.by_index(i) {
+                    if let Ok(f) = archive.by_index_raw(i) {
                         if let Ok(name) = f.name() {
                             name.ends_with("/info.json") || name == "info.json" || name == "mod_info.json"
                         } else {
@@ -168,6 +167,9 @@ pub(crate) fn parse_mod_zip(path: &Path, mtime: u64, size_bytes: u64) -> Result<
         title = clean_mod_name(&filename);
     }
 
+    // These strings are displayed in the UI; prevent metadata from inflating the catalog.
+    let title = title.chars().take(512).collect();
+    let author = author.chars().take(512).collect();
     Ok(ModMeta {
         filename,
         title,

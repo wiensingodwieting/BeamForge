@@ -1,0 +1,627 @@
+//! Application state and Slint model adapter. Heavy indexing lives in mods::catalog.
+use crate::{config::{self, Config}, filesystem, mods::{self, format_size, ModMeta, catalog::{self, Catalog, Index}}, platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem};
+use slint::{ModelRc, VecModel};
+use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::Arc};
+
+fn page_bounds(total: usize, requested: usize, size: usize) -> (usize, usize, std::ops::Range<usize>) {
+    let pages = total.div_ceil(size).max(1);
+    let page = requested.min(pages - 1);
+    let start = page * size;
+    (page, pages, start..start.saturating_add(size).min(total))
+}
+
+pub(crate) fn matches_filter(m: &ModMeta, selected: &HashSet<String>, query: &str, cat: &str, sub: &str) -> bool {
+    (cat == "All" || m.category == cat)
+        && (query.is_empty() || [&m.filename, &m.title, &m.category, &m.author].iter().any(|s| s.to_lowercase().contains(query)))
+        && match sub { "active" => selected.contains(&m.filename), "inactive" => !selected.contains(&m.filename), _ => true }
+}
+
+const CONFIG_FILE: &str = "config.json";
+pub(crate) const PROFILES_DIR: &str = "profiles";
+
+pub(crate) fn sanitize_profile_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ' ')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
+    ("West Coast, USA", "/levels/west_coast_usa/info.json", "west_coast_usa.jpg", include_bytes!("../ui/maps/west_coast_usa.jpg")),
+    ("Gridmap v2", "/levels/gridmap_v2/info.json", "gridmap_v2.jpg", include_bytes!("../ui/maps/gridmap_v2.jpg")),
+    ("Utah, USA", "/levels/utah/info.json", "utah.jpg", include_bytes!("../ui/maps/utah.jpg")),
+    ("East Coast, USA", "/levels/east_coast_usa/info.json", "east_coast_usa.jpg", include_bytes!("../ui/maps/east_coast_usa.jpg")),
+    ("Italy", "/levels/italy/info.json", "italy.jpg", include_bytes!("../ui/maps/italy.jpg")),
+    ("Jungle Rock Island", "/levels/jungle_rock_island/info.json", "jungle_rock_island.jpg", include_bytes!("../ui/maps/jungle_rock_island.jpg")),
+    ("Industrial Site", "/levels/industrial/info.json", "industrial.jpg", include_bytes!("../ui/maps/industrial.jpg")),
+    ("Small Island, USA", "/levels/small_island/info.json", "small_island.jpg", include_bytes!("../ui/maps/small_island.jpg")),
+    ("Johnson Valley", "/levels/johnson_valley/info.json", "johnson_valley.jpg", include_bytes!("../ui/maps/johnson_valley.jpg")),
+    ("Automation Test Track", "/levels/automation_test_track/info.json", "automation_test_track.jpg", include_bytes!("../ui/maps/automation_test_track.jpg")),
+    ("Hirochi Raceway", "/levels/hirochi_raceway/info.json", "hirochi_raceway.jpg", include_bytes!("../ui/maps/hirochi_raceway.jpg")),
+    ("Derby Arena", "/levels/derby/info.json", "derby.jpg", include_bytes!("../ui/maps/derby.jpg")),
+];
+
+type ConflictJob = (Arc<Index>, HashSet<String>);
+type ConflictResult = HashMap<String, String>;
+
+pub(crate) struct AppState {
+    pub(crate) config: Config,
+    map_previews: Option<PathBuf>,
+    mod_preview_dir: Option<std::sync::Arc<tempfile::TempDir>>,
+    preview_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
+    preview_worker: Option<std::thread::JoinHandle<()>>,
+    preview_pending: bool,
+    pub(crate) all_mods: Vec<ModMeta>,
+    pub(crate) active_mods: HashSet<String>,
+    pub(crate) profile_load_failed: bool,
+    pub(crate) presets: Vec<PresetItem>,
+    pub(crate) current_preset: String,
+    pub(crate) search_query: String,
+    pub(crate) category_filter: String,
+    pub(crate) sub_filter: String, // "all", "active", "inactive"
+    pub(crate) show_settings: bool,
+    pub(crate) show_new_profile_input: bool,
+    pub(crate) server: server::Supervisor,
+    pub(crate) server_logs: Vec<String>,
+    pub(crate) show_console: bool,
+    pub(crate) show_server_config: bool,
+    pub(crate) server_config_edit: Option<config::ServerConfigEdit>,
+    image_cache: HashMap<String, Option<slint::Image>>,
+    active_conflicts: HashMap<String, String>,
+    catalog_worker: worker::Latest<PathBuf, Catalog>,
+    conflict_worker: worker::Latest<ConflictJob, ConflictResult>,
+    index: Arc<Index>,
+    pub(crate) catalog_ready: bool,
+    conflicts_ready: bool,
+    pub(crate) catalog_status: String,
+    pub(crate) conflict_status: String,
+    preview_warning: String,
+    pub(crate) page: usize,
+    pub(crate) page_count: usize,
+}
+
+impl AppState {
+    pub(crate) fn new(map_previews: Option<PathBuf>) -> Self {
+        let _ = fs::create_dir_all(PROFILES_DIR);
+        let config: Config = fs::read_to_string(CONFIG_FILE)
+            .ok()
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .unwrap_or_default();
+
+        let is_first_run = config.storage_path.is_empty() || config.target_path.is_empty();
+
+        let mut state = Self {
+            config,
+            map_previews,
+            mod_preview_dir: None,
+            preview_rx: None,
+            preview_worker: None,
+            preview_pending: false,
+            all_mods: Vec::new(),
+            active_mods: HashSet::new(),
+            profile_load_failed: false,
+            presets: Vec::new(),
+            current_preset: String::new(),
+            search_query: String::new(),
+            category_filter: "All".into(),
+            sub_filter: "all".into(),
+            show_settings: is_first_run || std::env::args().any(|a| a == "--test-settings"),
+            show_new_profile_input: false,
+            server: server::Supervisor::default(),
+            server_logs: Vec::new(),
+            show_console: false,
+            show_server_config: false,
+            server_config_edit: None,
+            image_cache: HashMap::new(),
+            active_conflicts: HashMap::new(),
+            catalog_worker: worker::Latest::new(|path: PathBuf, cancel| catalog::scan(&path, cancel)),
+            conflict_worker: worker::Latest::new(|(index, selected): (Arc<Index>, HashSet<String>), cancel| catalog::conflicts(&index, &selected, cancel)),
+            index: Arc::new(Index::new()),
+            catalog_ready: false,
+            conflicts_ready: false,
+            catalog_status: String::new(),
+            conflict_status: String::new(),
+            preview_warning: String::new(),
+            page: 0,
+            page_count: 1,
+        };
+        state.scan_mods();
+        state.scan_presets();
+
+        if let Some(first) = state.presets.first() {
+            let name = first.name.clone();
+            if let Err(e) = state.load_preset(&name) {
+                eprintln!("Profile load failed: {e}");
+            }
+        }
+
+        state
+    }
+
+    pub(crate) fn get_map_items(&self) -> Vec<MapItem> {
+        let preview_dir = self.map_previews.as_deref();
+
+        let mut items = Vec::new();
+        let mut added_paths = HashSet::new();
+
+        // 1. Vanilla maps
+        for (title, path, filename, bytes) in VANILLA_MAPS {
+            let img = preview_dir.and_then(|dir| {
+                let target_file = dir.join(filename);
+                if !target_file.exists() && fs::write(&target_file, bytes).is_err() { return None; }
+                slint::Image::load_from_path(&target_file).ok()
+            }).unwrap_or_default();
+            items.push(MapItem {
+                title: (*title).into(),
+                path: (*path).into(),
+                badge: "VANILLA".into(),
+                preview: img,
+            });
+            added_paths.insert((*path).to_string());
+        }
+
+        // 2. Mod maps
+        for m in &self.all_mods {
+            if m.category == "Maps" {
+                let map_path = m.map_path.clone();
+                if map_path.is_empty() || added_paths.contains(&map_path) { continue; }
+                let img = if m.preview_file.is_empty() { slint::Image::default() } else {
+                    slint::Image::load_from_path(Path::new(&m.preview_file)).unwrap_or_default()
+                };
+
+                items.push(MapItem {
+                    title: m.title.clone().into(),
+                    path: map_path.clone().into(),
+                    badge: "MOD".into(),
+                    preview: img,
+                });
+                added_paths.insert(map_path);
+            }
+        }
+
+        items
+    }
+
+    pub(crate) fn save_config(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
+            let _ = fs::write(CONFIG_FILE, json);
+        }
+    }
+
+    pub(crate) fn scan_mods(&mut self) {
+        // Drop old preview results and cancel old scan/conflict snapshots.
+        self.preview_rx = None;
+        self.preview_pending = false;
+        self.mod_preview_dir = None;
+        self.all_mods.clear();
+        self.image_cache.clear();
+        self.active_conflicts.clear();
+        self.index = Arc::new(Index::new());
+        self.catalog_ready = false;
+        self.conflicts_ready = false;
+        self.catalog_status = "Scanning mod library…".into();
+        self.conflict_status.clear();
+        self.preview_warning.clear();
+        self.page = 0;
+        self.conflict_worker.cancel();
+        self.catalog_worker.request(PathBuf::from(&self.config.storage_path));
+    }
+
+    pub(crate) fn poll_catalog(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(result) = self.catalog_worker.poll() {
+            match result {
+                Ok(catalog) => {
+                    self.catalog_ready = true;
+                    self.catalog_status = format!("{} mods · {} rejected", catalog.mods.len(), catalog.rejected);
+                    println!("Found {} valid mods in storage", catalog.mods.len());
+                    self.all_mods = catalog.mods;
+                    self.index = catalog.index;
+                    self.recalculate_conflicts();
+                    self.start_previews();
+                }
+                Err(e) => {
+                    self.catalog_ready = false;
+                    self.catalog_status = format!("Scan unavailable: {e}");
+                }
+            }
+            changed = true;
+        }
+        if let Some(result) = self.conflict_worker.poll() {
+            match result {
+                Ok(conflicts) => {
+                    self.active_conflicts = conflicts;
+                    self.conflicts_ready = true;
+                    self.conflict_status = format!("{} mods with overlaps", self.active_conflicts.len());
+                }
+                Err(e) => {
+                    self.conflicts_ready = false;
+                    self.conflict_status = format!("Conflict analysis unavailable: {e}");
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn ensure_catalog_ready(&self) -> Result<(), String> {
+        if self.catalog_ready { Ok(()) } else { Err("Mod catalog is unavailable; finish a successful Refresh first".into()) }
+    }
+
+    fn start_previews(&mut self) {
+        if self.preview_worker.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.preview_pending = true;
+            return;
+        }
+        if let Some(worker) = self.preview_worker.take() {
+            let _ = worker.join(); // already finished
+        }
+        self.preview_pending = false;
+        if self.all_mods.is_empty() { return; }
+        let dir = match platform::files::preview_tempdir() {
+            Ok(dir) => dir,
+            Err(e) => { self.preview_warning = format!("Preview directory unavailable: {e}"); return; }
+        };
+        let dir = std::sync::Arc::new(dir);
+        let worker_dir = dir.clone();
+        let jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
+        let storage = PathBuf::from(&self.config.storage_path);
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let worker = std::thread::Builder::new().name("beamforge-previews".into()).spawn(move || {
+            let mut written = 0u64;
+            for (index, filename) in jobs.into_iter().enumerate() {
+                let source = storage.join(&filename);
+                let base = worker_dir.path().join(format!("mod-{index}"));
+                let result = mods::extract_zip_preview(&source, &base);
+                let result = if let Some(path) = result {
+                    let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
+                    if written.saturating_add(size) > 256 * 1024 * 1024 {
+                        let _ = fs::remove_file(path);
+                        let _ = tx.send((String::new(), "Preview disk budget reached".into()));
+                        break;
+                    }
+                    written += size;
+                    path.to_string_lossy().into_owned()
+                } else { String::new() };
+                if tx.send((filename, result)).is_err() { break; }
+            }
+        });
+        match worker {
+            Ok(worker) => {
+                self.mod_preview_dir = Some(dir);
+                self.preview_rx = Some(rx);
+                self.preview_worker = Some(worker);
+            }
+            Err(e) => self.preview_warning = format!("Cannot start preview worker: {e}"),
+        }
+    }
+
+    pub(crate) fn poll_previews(&mut self) -> bool {
+        if self.preview_pending && self.preview_worker.as_ref().is_none_or(|w| w.is_finished()) {
+            self.start_previews();
+            return true;
+        }
+        let mut changed = false;
+        let mut done = false;
+        if let Some(rx) = &self.preview_rx {
+            for _ in 0..16 {
+                match rx.try_recv() {
+                    Ok((name, path)) => {
+                        if name.is_empty() {
+                            self.preview_warning = path;
+                            changed = true;
+                        } else if let Some(m) = self.all_mods.iter_mut().find(|m| m.filename == name) {
+                            m.preview_file = path;
+                            self.image_cache.remove(&name);
+                            changed = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => { done = true; break; }
+                }
+            }
+        }
+        if done { self.preview_rx = None; }
+        changed
+    }
+
+    pub(crate) fn scan_presets(&mut self) {
+        self.presets.clear();
+        if !fs::symlink_metadata(PROFILES_DIR).is_ok_and(|m| platform::files::is_plain_dir(&m)) { return; }
+        if let Ok(entries) = fs::read_dir(PROFILES_DIR) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json")
+                    && fs::symlink_metadata(&path).is_ok_and(|m| platform::files::is_plain_file(&m))
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| platform::files::validate_component(n).is_ok()) {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let count = fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|d| serde_json::from_str::<Vec<String>>(&d).ok())
+                            .map(|v| v.len() as i32)
+                            .unwrap_or(0);
+                        self.presets.push(PresetItem {
+                            name: stem.into(),
+                            count,
+                        });
+                    }
+                }
+            }
+        }
+
+        self.presets.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    pub(crate) fn recalculate_conflicts(&mut self) {
+        self.active_conflicts.clear();
+        self.conflicts_ready = false;
+        if self.catalog_ready {
+            self.conflict_status = "Checking overlaps…".into();
+            self.conflict_worker.request((self.index.clone(), self.active_mods.clone()));
+        }
+    }
+
+    pub(crate) fn load_preset(&mut self, name: &str) -> Result<(), String> {
+        let result = (|| -> Result<Vec<String>, String> {
+            let safe_name = sanitize_profile_name(name);
+            if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+            let dir = Path::new(PROFILES_DIR);
+            if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) { return Err("Profile directory must not be a symlink".into()); }
+            let filename = format!("{}.json", safe_name);
+            platform::files::validate_component(&filename)?;
+            let path = dir.join(filename);
+            if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
+                return Err("Profile is not a regular file".into());
+            }
+            let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let mods: Vec<String> = serde_json::from_str(&data).map_err(|e| e.to_string())?;
+            for name in &mods { filesystem::deployment::validate_name(name)?; }
+            Ok(mods)
+        })();
+        match result {
+            Ok(mods) => {
+                self.current_preset = name.to_string();
+                self.active_mods = mods.into_iter().collect();
+                self.profile_load_failed = false;
+                self.recalculate_conflicts();
+                Ok(())
+            }
+            Err(e) => { self.profile_load_failed = true; Err(e) }
+        }
+    }
+
+    pub(crate) fn save_preset_by_name(&mut self, name: &str) -> Result<(), String> {
+        let safe_name = sanitize_profile_name(name);
+        if self.profile_load_failed || safe_name.is_empty() || safe_name != name {
+            return Err("Select a valid profile first; invalid profile name or state".into());
+        }
+        let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
+        let mut mods_vec: Vec<&String> = self.active_mods.iter().collect();
+        for name in &mods_vec { filesystem::deployment::validate_name(name)?; }
+        mods_vec.sort();
+        let json = serde_json::to_string_pretty(&mods_vec).map_err(|e| e.to_string())?;
+        profiles::save(&path, json.as_bytes(), false)?;
+        self.scan_presets();
+        Ok(())
+    }
+
+    pub(crate) fn delete_preset_by_name(&mut self, name: &str) -> Result<(), String> {
+        let safe_name = sanitize_profile_name(name);
+        if safe_name.is_empty() || safe_name != name { return Err("Invalid profile name".into()); }
+        let dir = Path::new(PROFILES_DIR);
+        if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) {
+            return Err("Profile directory must not be a symlink".into());
+        }
+        let filename = format!("{}.json", safe_name);
+        platform::files::validate_component(&filename)?;
+        let path = dir.join(filename);
+        if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?) {
+            return Err("Profile is not a regular file".into());
+        }
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        if self.current_preset == safe_name {
+            self.current_preset.clear();
+        }
+        self.scan_presets();
+        Ok(())
+    }
+
+    pub(crate) fn is_server_running(&self) -> bool {
+        self.server.is_active()
+    }
+
+    pub(crate) fn ensure_server_idle(&self) -> Result<(), String> {
+        self.server.can_start()?;
+        platform::ensure_no_external_server()
+    }
+
+    pub(crate) fn push_server_log(&mut self, line: String) {
+        self.server_logs.push(line);
+        if self.server_logs.len() > 1000 {
+            let excess = self.server_logs.len() - 1000;
+            self.server_logs.drain(0..excess);
+        }
+    }
+
+    pub(crate) fn activate(&self) -> Result<usize, String> {
+        self.ensure_catalog_ready()?;
+        if !self.conflicts_ready { return Err("Wait for successful conflict analysis".into()); }
+        if self.profile_load_failed {
+            return Err("Select a valid profile before applying mods".into());
+        }
+        for name in &self.active_mods {
+            filesystem::deployment::validate_name(name)?;
+            if !self.all_mods.iter().any(|m| &m.filename == name) {
+                return Err(format!("Selected archive is missing or invalid: {name}"));
+            }
+            mods::archive::open(&Path::new(&self.config.storage_path).join(name))?;
+        }
+        filesystem::deployment::apply(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+            &self.active_mods,
+        )
+    }
+
+    pub(crate) fn sync_ui(&mut self, ui: &AppWindow) {
+        ui.set_storage_path(self.config.storage_path.clone().into());
+        ui.set_target_path(self.config.target_path.clone().into());
+        ui.set_server_bin_path(self.config.server_bin_path.clone().into());
+        ui.set_current_preset(self.current_preset.clone().into());
+        ui.set_active_category(self.category_filter.clone().into());
+        ui.set_sub_filter(self.sub_filter.clone().into());
+        ui.set_show_settings(self.show_settings);
+        ui.set_show_new_profile_input(self.show_new_profile_input);
+        ui.set_show_console(self.show_console);
+        ui.set_console_text(self.server_logs.join("\n").into());
+        ui.set_show_server_config(self.show_server_config);
+
+        let running = self.is_server_running();
+        ui.set_server_running(running);
+
+        ui.set_presets(ModelRc::new(VecModel::from(self.presets.clone())));
+
+        self.sync_mods_ui(ui);
+    }
+
+    pub(crate) fn sync_mods_ui(&mut self, ui: &AppWindow) {
+        let query = self.search_query.to_lowercase();
+        let cat = &self.category_filter;
+        let sub = &self.sub_filter;
+
+        let total = self.all_mods.len();
+        let active = self.all_mods.iter().filter(|m| self.active_mods.contains(&m.filename)).count();
+        let inactive = total.saturating_sub(active);
+
+        let total_active_bytes: u64 = self
+            .all_mods
+            .iter()
+            .filter(|m| self.active_mods.contains(&m.filename))
+            .map(|m| m.size_bytes)
+            .sum();
+
+        ui.set_total_count(total as i32);
+        ui.set_active_count(active as i32);
+        ui.set_inactive_count(inactive as i32);
+        ui.set_total_size_str(format_size(total_active_bytes).into());
+
+        // Feature 3: Active mod conflicts
+        ui.set_conflict_count(self.active_conflicts.len() as i32);
+
+        const PAGE_SIZE: usize = 64;
+        let visible: Vec<_> = self.all_mods.iter().filter(|m| {
+            matches_filter(m, &self.active_mods, &query, cat, sub)
+        }).collect();
+        let (page_index, page_count, range) = page_bounds(visible.len(), self.page, PAGE_SIZE);
+        self.page = page_index;
+        self.page_count = page_count;
+        let page = &visible[range];
+        self.image_cache.retain(|name, _| page.iter().any(|m| &m.filename == name));
+        ui.set_has_previous_page(self.page > 0);
+        ui.set_has_next_page(self.page + 1 < self.page_count);
+        if !self.catalog_ready {
+            ui.set_show_delete_modal(false);
+            ui.set_mod_to_delete("".into());
+            if self.show_server_config {
+                // During a scan all_mods is empty, so only stock maps can be offered.
+                let items = self.get_map_items();
+                let preview = items.iter().find(|item| item.path == ui.get_cfg_map())
+                    .map(|item| item.preview.clone()).unwrap_or_default();
+                ui.set_map_items(ModelRc::new(VecModel::from(items)));
+                ui.set_preview_map_img(preview);
+            }
+        }
+        ui.set_page_label(format!("Page {} / {}", self.page + 1, self.page_count).into());
+        ui.set_catalog_status(format!("{}  {}  {}", self.catalog_status, self.conflict_status, self.preview_warning).trim().into());
+        ui.set_catalog_ready(self.catalog_ready);
+        ui.set_conflicts_ready(self.conflicts_ready);
+        let filtered: Vec<ModItem> = page.iter()
+            .map(|m| {
+                let (has_conflict, conflict_desc) = if let Some(desc) = self.active_conflicts.get(&m.filename) {
+                    (true, desc.clone())
+                } else {
+                    (false, String::new())
+                };
+
+                let (has_preview, img) = match self.image_cache.get(&m.filename) {
+                    Some(Some(img)) => (true, img.clone()),
+                    Some(None) => (false, slint::Image::default()),
+                    None => {
+                        let img_opt = if !m.preview_file.is_empty() && m.preview_file != "none" {
+                            let p = Path::new(&m.preview_file);
+                            if p.exists() {
+                                slint::Image::load_from_path(p).ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let has_p = img_opt.is_some();
+                        let fallback_img = img_opt.clone().unwrap_or_default();
+                        self.image_cache.insert(m.filename.clone(), img_opt);
+                        (has_p, fallback_img)
+                    }
+                };
+
+                ModItem {
+                    name: m.filename.clone().into(),
+                    title: m.title.clone().into(),
+                    category: m.category.clone().into(),
+                    author: m.author.clone().into(),
+                    size_str: m.size_str.clone().into(),
+                    checked: self.active_mods.contains(&m.filename),
+                    has_preview,
+                    preview: img,
+                    has_conflict,
+                    conflict_desc: conflict_desc.into(),
+                }
+            })
+            .collect();
+
+        ui.set_mods(ModelRc::new(VecModel::from(filtered)));
+    }
+
+    pub(crate) fn delete_mod_from_storage(&mut self, filename: &str) -> Result<(), String> {
+        self.ensure_catalog_ready()?;
+        let safe_filename = filename.to_string();
+        if !self.all_mods.iter().any(|m| m.filename == safe_filename) {
+            return Err("Mod is not present in the scanned storage".into());
+        }
+        filesystem::deployment::delete_archive(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+            filename,
+        )?;
+
+        // Update in-memory state
+        self.all_mods.retain(|m| m.filename != safe_filename);
+        self.active_mods.remove(&safe_filename);
+        self.image_cache.remove(&safe_filename);
+        self.scan_mods();
+
+        Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn page_bounds_never_skip_or_duplicate_items() {
+        assert_eq!(page_bounds(0, 99, 64), (0, 1, 0..0));
+        assert_eq!(page_bounds(160, 0, 64), (0, 3, 0..64));
+        assert_eq!(page_bounds(160, 1, 64), (1, 3, 64..128));
+        assert_eq!(page_bounds(160, 99, 64), (2, 3, 128..160));
+    }
+    #[test]
+    fn bulk_and_display_filters_agree_on_selection_and_search() {
+        let item = ModMeta { filename: "мод.zip".into(), title: "Toyota".into(), category: "Cars".into(), ..Default::default() };
+        let selected = HashSet::from([item.filename.clone()]);
+        assert!(matches_filter(&item, &selected, "toyota", "Cars", "active"));
+        assert!(!matches_filter(&item, &selected, "toyota", "Cars", "inactive"));
+        assert!(!matches_filter(&item, &selected, "toyota", "Maps", "all"));
+    }
+}
