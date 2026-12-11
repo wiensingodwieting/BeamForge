@@ -7,3 +7,6 @@ mod preview;
 pub(crate) use preview::extract_zip_preview;
 
 pub(crate) mod catalog;
+
+mod cache;
+pub(crate) use cache::PreviewCache;

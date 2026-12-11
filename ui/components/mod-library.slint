@@ -36,14 +36,14 @@ component ModCard inherits Rectangle {
     callback toggle();
     border-radius: 5px;
     border-width: 1px;
-    border-color: root.focused_item ? #6295e6 : (body_touch.has-hover ? #526173 : #303740);
-    background: root.focused_item ? #222f43 : #1e232a;
+    border-color: root.focused_item ? #6295e6 : (body_touch.has-hover ? #526173 : #252b32);
+    background: root.focused_item ? #222f43 : #1b2027;
     body_touch := TouchArea {
         enabled: root.ready;
         clicked => { root.inspect(); }
     }
     VerticalLayout {
-        padding: 7px;
+        padding: 5px;
         spacing: 4px;
         ModPreview {
             item: root.item;
@@ -59,35 +59,34 @@ component ModCard inherits Rectangle {
             overflow: elide;
             vertical-alignment: center;
         }
-        Text {
-            text: root.item.category + " · " + root.item.size_str;
-            color: #aeb8c6;
-            font-size: 11px;
-            height: 16px;
-            min-width: 0px;
-            overflow: elide;
-        }
         HorizontalLayout {
-            height: 22px;
-            spacing: 6px;
+            spacing: 4px;
+            height: 18px;
             Text {
-                text: root.item.has_conflict ? "Overlap" : (root.item.checked ? "Selected" : "Not selected");
-                color: root.item.has_conflict ? #f5ad82 : (root.item.checked ? #a8c9f9 : #aeb8c6);
+                text: root.item.category + " · " + root.item.size_str;
+                color: #aeb8c6;
                 font-size: 11px;
                 min-width: 0px;
                 overflow: elide;
                 horizontal-stretch: 1;
                 vertical-alignment: center;
             }
-            VerticalLayout {
-                alignment: center;
-                CustomCheckbox {
-                    checked: root.item.checked;
-                    toggled => { if (root.ready) { root.toggle(); } }
-                }
+            if root.item.has_conflict: Text {
+                text: "Overlap";
+                color: #f5ad82;
+                font-size: 11px;
+                vertical-alignment: center;
             }
         }
     }
+    // Independent hit target on top of the preview, not inside the body action.
+    CustomCheckbox {
+        x: root.width - self.width - 10px;
+        y: 10px;
+        checked: root.item.checked;
+        toggled => { if (root.ready) { root.toggle(); } }
+    }
+
 }
 
 component ModRow inherits Rectangle {
@@ -175,7 +174,7 @@ export component ModLibrary inherits Rectangle {
     background: #14181e;
     border-radius: 5px;
     border-width: 1px;
-    border-color: #2d333d;
+    border-color: #252b32;
     clip: true;
     // Reserve room for the scroll bar. The page is limited to 64 items by Rust.
     private property <length> grid_width: max(1px, root.width - 22px);

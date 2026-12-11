@@ -1,6 +1,8 @@
 use std::{fs, path::{Path, PathBuf}};
 
-pub(crate) fn extract_zip_preview(zip_path: &Path, out_base: &Path) -> Option<PathBuf> {
+pub(crate) fn extract_zip_preview(
+    zip_path: &Path, out_base: &Path, cache: Option<&super::PreviewCache>,
+) -> Option<(PathBuf, bool)> {
     let mut archive = super::archive::open(zip_path).ok()?;
 
     let mut best_index = None;
@@ -99,21 +101,28 @@ pub(crate) fn extract_zip_preview(zip_path: &Path, out_base: &Path) -> Option<Pa
 
     let entry = archive.by_index(best_index?).ok()?;
     let buf = super::archive::read_limited(entry, super::archive::MAX_PREVIEW_BYTES).ok()?;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format().ok()?;
-    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) { return None; }
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
-    let decoded = reader.decode().ok()?;
-    let thumbnail = decoded.thumbnail(640, 360);
+    let (thumbnail, hit) = if let Some(image) = cache.and_then(|cache| cache.lookup(&buf)) {
+        (image, true)
+    } else {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(&buf)).with_guessed_format().ok()?;
+        if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) { return None; }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(96 * 1024 * 1024);
+        reader.limits(limits);
+        let thumbnail = reader.decode().ok()?.thumbnail(640, 360);
+        // Use the same RGBA representation on cache hits and misses.
+        let thumbnail = image::DynamicImage::ImageRgba8(thumbnail.to_rgba8());
+        if let Some(cache) = cache { cache.store(&buf, &thumbnail); }
+        (thumbnail, false)
+    };
     let target = out_base.with_extension("png");
     let mut out = crate::platform::files::create_private_file(&target).ok()?;
     let result = thumbnail.write_to(&mut out, image::ImageFormat::Png);
     drop(out);
     if result.is_err() { let _ = fs::remove_file(&target); return None; }
-    Some(target)
+    Some((target, hit))
 }
 
 #[cfg(test)]
@@ -126,10 +135,10 @@ mod tests {
         let archive = root.path().join("good.zip");
         fs::write(&archive, fixtures::VALID_PREVIEW).unwrap();
         let base = root.path().join("thumb");
-        let path = extract_zip_preview(&archive, &base).unwrap();
+        let path = extract_zip_preview(&archive, &base, None).unwrap().0;
         assert_eq!(image::image_dimensions(&path).unwrap(), (640, 360));
         let before = fs::read(&path).unwrap();
-        assert!(extract_zip_preview(&archive, &base).is_none());
+        assert!(extract_zip_preview(&archive, &base, None).is_none());
         assert_eq!(fs::read(path).unwrap(), before);
     }
     #[test]
@@ -138,7 +147,7 @@ mod tests {
         let archive = root.path().join("large.zip");
         fs::write(&archive, fixtures::LARGE_PREVIEW).unwrap();
         let base = root.path().join("thumb");
-        assert!(extract_zip_preview(&archive, &base).is_none());
+        assert!(extract_zip_preview(&archive, &base, None).is_none());
         assert!(!base.with_extension("png").exists());
     }
 }

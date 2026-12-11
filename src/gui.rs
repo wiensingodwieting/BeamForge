@@ -42,6 +42,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         });
     }
 
+    ui.set_grid_view(state.borrow().saved_grid_view());
     state.borrow_mut().sync_ui(&ui);
 
     // Background timer to poll server process state and stream logs
@@ -738,6 +739,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     }
 
     let result = ui.run();
+    if result.is_ok() { state.borrow().save_grid_view(ui.get_grid_view()); }
     if let Err(e) = state.borrow_mut().server.shutdown() {
         eprintln!("Managed server shutdown failed: {e}");
     }

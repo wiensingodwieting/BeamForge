@@ -54,6 +54,7 @@ type ConflictResult = HashMap<String, String>;
 pub(crate) struct AppState {
     pub(crate) config: Config,
     map_previews: Option<PathBuf>,
+    preview_cache: Option<mods::PreviewCache>,
     mod_preview_dir: Option<std::sync::Arc<tempfile::TempDir>>,
     preview_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
     preview_worker: Option<std::thread::JoinHandle<()>>,
@@ -97,8 +98,10 @@ impl AppState {
 
         let is_first_run = config.storage_path.is_empty() || config.target_path.is_empty();
 
+        let preview_cache = map_previews.as_deref().and_then(mods::PreviewCache::open);
         let mut state = Self {
             config,
+            preview_cache,
             map_previews,
             mod_preview_dir: None,
             preview_rx: None,
@@ -143,6 +146,14 @@ impl AppState {
         }
 
         state
+    }
+
+    pub(crate) fn saved_grid_view(&self) -> bool {
+        self.preview_cache.as_ref().and_then(mods::PreviewCache::grid_view).unwrap_or(true)
+    }
+
+    pub(crate) fn save_grid_view(&self, grid: bool) {
+        if let Some(cache) = &self.preview_cache { cache.save_grid_view(grid); }
     }
 
     pub(crate) fn get_map_items(&self) -> Vec<MapItem> {
@@ -273,14 +284,18 @@ impl AppState {
         let worker_dir = dir.clone();
         let jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
         let storage = PathBuf::from(&self.config.storage_path);
+        let cache = self.preview_cache.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
         let worker = std::thread::Builder::new().name("beamforge-previews".into()).spawn(move || {
             let mut written = 0u64;
+            let mut hits = 0usize;
+            let mut generated = 0usize;
             for (index, filename) in jobs.into_iter().enumerate() {
                 let source = storage.join(&filename);
                 let base = worker_dir.path().join(format!("mod-{index}"));
-                let result = mods::extract_zip_preview(&source, &base);
-                let result = if let Some(path) = result {
+                let result = mods::extract_zip_preview(&source, &base, cache.as_ref());
+                let result = if let Some((path, hit)) = result {
+                    if hit { hits += 1; } else { generated += 1; }
                     let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
                     if written.saturating_add(size) > 256 * 1024 * 1024 {
                         let _ = fs::remove_file(path);
@@ -292,6 +307,7 @@ impl AppState {
                 } else { String::new() };
                 if tx.send((filename, result)).is_err() { break; }
             }
+            println!("Preview cache: {} hits, {} generated (enabled: {})", hits, generated, cache.is_some());
         });
         match worker {
             Ok(worker) => {

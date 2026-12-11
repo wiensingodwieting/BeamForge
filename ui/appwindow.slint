@@ -543,7 +543,7 @@ export component AppWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: root.server_running ? "Process active" : "No process";
+                                        text: root.server_running ? "Process active" : "Server stopped";
                                         color: root.server_running ? #4ade80 : #9ca3af;
                                         font-size: 12px;
                                         font-weight: 600;
@@ -679,24 +679,6 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        Text {
-                            text: root.active_count + " / " + root.total_count + " selected   ·   " + root.total_size_str;
-                            color: #aeb8c6;
-                            font-size: 12px;
-                            overflow: elide;
-                            min-width: 0px;
-                            horizontal-stretch: 1;
-                            vertical-alignment: center;
-                        }
-                        if root.conflict_count > 0: Text {
-                            text: root.conflict_count + " mods with overlaps";
-                            color: #f5ad82;
-                            font-size: 12px;
-                            vertical-alignment: center;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 6px;
                         ActionButton {
                             text: "Select all";
                             action_enabled: root.catalog_ready;
@@ -707,7 +689,15 @@ export component AppWindow inherits Window {
                             action_enabled: root.catalog_ready;
                             clicked => { root.deselect_all(); }
                         }
-                        Rectangle { horizontal-stretch: 1; }
+                        Text {
+                            text: root.active_count + " / " + root.total_count + " selected   ·   " + root.total_size_str;
+                            color: #aeb8c6;
+                            font-size: 12px;
+                            overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
                         ActionButton {
                             text: "Refresh";
                             has_icon: true;
@@ -738,6 +728,16 @@ export component AppWindow inherits Window {
                             text: "Unselected (" + root.inactive_count + ")";
                             is_active: root.sub_filter == "inactive";
                             clicked => { root.filter_sub("inactive"); }
+                        }
+                        if root.conflict_count > 0: Text {
+                            text: root.conflict_count + " mods with overlaps";
+                            color: #f5ad82;
+                            font-size: 12px;
+                            min-width: 0px;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
                         }
                     }
                     HorizontalLayout {

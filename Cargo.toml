@@ -17,5 +17,8 @@ tempfile = "3.27.0"
 toml_edit = "0.25.19"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
 [build-dependencies]
 slint-build = "1.9"

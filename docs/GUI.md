@@ -26,12 +26,19 @@ additional owners. This intentionally does not materialize all pairs. Long
 example strings are abbreviated. Pending analysis is shown as pending, not as
 proof of no conflicts.
 
-Grid is the default each session. View and inspector do not yet persist between
-launches. The inspector closes when filtering/paging removes its archive.
+Grid is the default when no saved preference is available. On Linux the last
+Grid/List mode is saved on normal exit in the optional private preview cache.
+Deleting the cache resets this preference. Windows still defaults to Grid until
+its persistent storage is implemented. The inspector closes when filtering/paging
+removes its archive and does not persist between launches. Cards put the selection
+checkbox over the upper-right corner of the original preview, independently of
+opening the inspector. The toolbar keeps the bulk operations and selection count
+on one row. A stopped status refers to BeamForge's own process, not proof that
+there is no other server running.
 File reveal and deletion are accessible in the inspector; delete goes through
 the existing confirmation and backend checks. No new file mutation path.
 
 Remaining work: native GUI interaction tests, visual/HiDPI review on both
-platforms, keyboard accessibility review, persistent preview cache, complete
+platforms, keyboard accessibility review, native Windows cache, complete
 on-demand conflict browser, stock vehicle/map discovery if desired, decomposition
 of the remaining modal dialogs. Windows deployment remains disabled.
