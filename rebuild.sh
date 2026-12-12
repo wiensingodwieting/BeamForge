@@ -1,17 +1,8 @@
 #!/usr/bin/env bash
-set -e
-cd "$(dirname "$0")"
-
-echo "=== Сборка BeamForge (Release) ==="
-export TMPDIR=/tmp
-export TEMPDIR=/tmp
-export TMP=/tmp
-
-if [ -f "/etc/NIXOS" ]; then
-    nix-shell --run "cargo build --release"
-else
-    cargo build --release
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+if [[ -f /etc/NIXOS ]]; then
+    exec nix-shell --run 'cargo build --locked --release && ./run.sh'
 fi
-
-echo "=== Запуск BeamForge... ==="
-./run.sh
+cargo build --locked --release
+exec ./run.sh

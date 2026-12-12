@@ -17,8 +17,18 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args_os().skip(1);
     if let Some(mode) = args.next() {
         let mode = mode.to_str();
+        if mode == Some("--version") {
+            if args.next().is_some() {
+                eprintln!("--version takes no arguments");
+                return std::process::ExitCode::FAILURE;
+            }
+            println!("BeamForge {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
         if !matches!(mode, Some("--check-archive" | "--verify-archive")) {
-            eprintln!("Usage: beamforge [--check-archive PATH | --verify-archive PATH]");
+            eprintln!(
+                "Usage: beamforge [--version | --check-archive PATH | --verify-archive PATH]"
+            );
             return std::process::ExitCode::FAILURE;
         }
         let Some(path) = args.next() else {

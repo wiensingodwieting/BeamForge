@@ -10,6 +10,8 @@ pkgs.mkShell {
     cargo-audit
     cargo-deny
     pkg-config
+    python3
+    desktop-file-utils
     fontconfig
     freetype
     libxkbcommon

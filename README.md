@@ -37,45 +37,52 @@ limitations](docs/SERVER-LIFECYCLE.md).
 
 ## Installation & Running
 
-### Pre-built binary (Recommended)
+### Portable Linux x86_64 (glibc)
 
-Download the latest release archive from [Releases](https://github.com/wiensingodwieting/beamforge/releases):
+The 0.4.0 release is not ready until the candidate passes the checklist in
+[release verification](docs/RELEASE.md). Download the archive and its SHA-256
+file from the same trusted release. In a new user-owned directory:
 
 ```bash
-tar -xzvf beamforge-*-linux-x86_64.tar.gz
-cd beamforge-*-linux-x86_64
-./run.sh
+sha256sum -c beamforge-v0.4.0-linux-x86_64.tar.gz.sha256 && tar -xzf beamforge-v0.4.0-linux-x86_64.tar.gz && cd beamforge-v0.4.0-linux-x86_64 && ./run.sh
 ```
+
+Stop if the checksum fails. A checksum detects corruption, not replacement of
+both files by an attacker. Keep this directory writable by your own account;
+never launch BeamForge as root. Native graphics and display libraries are
+required. The CI binary is built on Ubuntu 24.04; older glibc distributions,
+NixOS portable compatibility and Windows are not claimed as supported.
 
 ### Building from source
 
-Requirements: Rust 1.75+ and system libraries (`wayland`, `libxkbcommon`, `libGL` / `mesa`, `fontconfig`).
+The candidate CI toolchain is Rust 1.95.0 (minimum supported Rust is not yet
+verified). Install the development libraries listed in the Linux CI workflow.
 
 ```bash
 git clone https://github.com/wiensingodwieting/beamforge.git
 cd beamforge
-cargo run --release
-```
-
-### Arch Linux (AUR / PKGBUILD)
-
-```bash
-cd aur && makepkg -si
+cargo build --locked --release
+./run.sh
 ```
 
 ### NixOS
 
+Build natively rather than assuming the Ubuntu binary works:
+
 ```bash
-./run.sh
+nix-shell --run 'cargo build --locked --release && ./run.sh'
 ```
+
+The desktop launcher does not initialize a Nix shell; on NixOS use the command
+above unless the native binary has the required runtime environment already.
 
 ### Desktop launcher (optional)
 
-To integrate BeamForge into your desktop application menu:
-
-```bash
-./install-desktop.sh
-```
+Run `bash install-desktop.sh` from a supported portable or source installation.
+The entry uses the installation's absolute path (spaces are supported). Paths
+with ambiguous desktop-entry characters are rejected explicitly. Reinstall the
+launcher if you move BeamForge. AUR packaging is withdrawn for 0.4.0; see
+[Arch packaging status](aur/README.md) in the source repository.
 
 ## Configuration
 
@@ -85,7 +92,10 @@ On first run, BeamForge prompts you to set up your directory paths:
 2. **Server Target**: Path to `Resources/Client`.
 3. **Server Script / Binary**: Path to `start-server.sh` or `BeamMP-Server`.
 
-Paths are saved locally in `config.json` (ignored by git).
+Paths are saved in `config.json` and profiles in `profiles/`, relative to the
+installation directory. Back up both before upgrading; extract to a new
+directory rather than overwriting the old installation. See
+[recovery and legacy migration](docs/RECOVERY.md).
 
 ## License
 

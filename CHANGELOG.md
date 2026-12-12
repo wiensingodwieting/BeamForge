@@ -5,6 +5,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.0] — release candidate (not published)
+
+- Modular backend, bounded archive inspection and optional payload integrity checks.
+- Owned deployment manifests, rollback and profile recovery; archive deletion disabled.
+- Explicit Save, Apply and Start; graceful server shutdown with manual force stop.
+- Hybrid mod catalog, background previews, bounded cache and metadata.
+- Portable launcher without automatic Cargo builds; checksummed release candidates.
+- Linux release pending manual compatibility, security and recovery validation.
+- Windows and AUR are not supported release targets in 0.4.0.
+
 ## [0.3.0] — 2026-11-14
 
 ### 🌟 Highlights
