@@ -23,6 +23,10 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 4. **Start applied** starts the last applied deployment from the target manifest, not the current draft. Apply an empty profile once if no mods are wanted. The target must be the selected server's `Resources/Client` directory.
 5. Archive deletion in BeamForge is disabled to protect earlier deployments. Profile archiving requires confirmation and retains a backup. See [recovery instructions](docs/RECOVERY.md).
 
+## Archive inspection
+
+Catalog scans and Apply/Start inspect ZIP structure under explicit metadata limits; they do not fully decode or authenticate every resource. See [archive checks and compatibility limits](docs/ARCHIVE-CHECKS.md) for the separate read-only payload verification command, resource limits and known limitations.
+
 ## Installation & Running
 
 ### Pre-built binary (Recommended)

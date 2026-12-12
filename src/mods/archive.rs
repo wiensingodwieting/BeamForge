@@ -1,13 +1,12 @@
 //! Shared limits for ZIP inspection; never extracts archive paths to disk.
+use super::zip_budget::{self, MAX_NAMES_TOTAL, MAX_NAME_BYTES};
 use crate::platform::files;
 use std::{fs, io::Read, path::Path};
 
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_ENTRIES: usize = 100_000;
-const MAX_NAME_BYTES: usize = 4096;
-const MAX_NAMES_TOTAL: usize = 32 * 1024 * 1024;
+pub(crate) type Archive = zip::ZipArchive<zip_budget::ArchiveReader>;
 
 fn safe_entry_name(name: &str) -> bool {
     let name = name.strip_suffix('/').unwrap_or(name);
@@ -19,7 +18,7 @@ fn safe_entry_name(name: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
+pub(crate) fn open(path: &Path) -> Result<Archive, String> {
     let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !files::is_plain_file(&meta) || meta.len() > MAX_ARCHIVE_BYTES {
         return Err("Archive is not a regular file or exceeds 16 GiB".into());
@@ -34,14 +33,14 @@ pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
     {
         return Err("Archive changed while opening; refresh the library".into());
     }
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
-    if archive.len() > MAX_ENTRIES {
-        return Err("Archive has too many entries".into());
-    }
+    let mut archive = zip_budget::open(file, opened.len())?;
     let mut total = 0usize;
     for i in 0..archive.len() {
-        let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+        let entry = archive.by_index_data(i).map_err(|e| e.to_string())?;
         let name = entry.name().map_err(|e| e.to_string())?;
+        if entry.is_symlink() || entry.encrypted() {
+            return Err("ZIP symlink or encrypted entry is unsupported".into());
+        }
         if !safe_entry_name(&name) {
             return Err("Unsafe or oversized ZIP entry name".into());
         }
@@ -49,6 +48,17 @@ pub(crate) fn open(path: &Path) -> Result<zip::ZipArchive<fs::File>, String> {
         if total > MAX_NAMES_TOTAL {
             return Err("Archive entry names exceed budget".into());
         }
+    }
+    if archive
+        .has_overlapping_entries()
+        .map_err(|e| e.to_string())?
+    {
+        return Err("ZIP entries overlap or extend into the central directory".into());
+    }
+    if files::FileStamp::at(path).map_err(|e| e.to_string())?
+        != files::FileStamp::from_metadata(&opened).map_err(|e| e.to_string())?
+    {
+        return Err("Archive changed during inspection; refresh the library".into());
     }
     Ok(archive)
 }
@@ -63,6 +73,57 @@ pub(crate) fn read_limited(reader: impl Read, max: usize) -> Result<Vec<u8>, Str
         return Err("ZIP entry exceeds read budget".into());
     }
     Ok(buf)
+}
+
+/// Optional full payload check: streaming CRC and size validation, never extract.
+/// The caller must supply a process-level timeout for a hard wall-clock limit.
+pub(crate) fn verify_payloads(path: &Path) -> Result<(usize, u64), String> {
+    const MAX_ENTRY: u64 = 8 * 1024 * 1024 * 1024;
+    const MAX_TOTAL: u64 = 32 * 1024 * 1024 * 1024;
+    let stamp = files::FileStamp::at(path).map_err(|e| e.to_string())?;
+    let mut archive = open(path)?;
+    let mut declared = 0u64;
+    for i in 0..archive.len() {
+        let entry = archive.by_index_data(i).map_err(|e| e.to_string())?;
+        declared = declared
+            .checked_add(entry.size())
+            .ok_or("Expanded ZIP size overflow")?;
+        if entry.size() > MAX_ENTRY || declared > MAX_TOTAL {
+            return Err("Full verification expanded byte budget exceeded".into());
+        }
+    }
+    let mut total = 0u64;
+    let mut buffer = [0u8; 64 * 1024];
+    for i in 0..archive.len() {
+        let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
+        let mut entry = archive
+            .by_index_with_options(i, options)
+            .map_err(|e| format!("Entry {i}: {e}"))?;
+        let expected = entry.size();
+        let mut bytes = 0u64;
+        loop {
+            let n = entry
+                .read(&mut buffer)
+                .map_err(|e| format!("Entry {i}: {e}"))?;
+            if n == 0 {
+                break;
+            } // EOF is essential for the upstream CRC check.
+            bytes += n as u64;
+            total += n as u64;
+            if bytes > expected || bytes > MAX_ENTRY || total > MAX_TOTAL {
+                return Err("Full verification actual byte budget exceeded".into());
+            }
+        }
+        if bytes != expected {
+            return Err(format!(
+                "Entry {i}: decoded size differs from central directory"
+            ));
+        }
+    }
+    if files::FileStamp::at(path).map_err(|e| e.to_string())? != stamp {
+        return Err("ZIP changed during full verification".into());
+    }
+    Ok((archive.len(), total))
 }
 
 #[cfg(test)]
@@ -97,6 +158,32 @@ mod tests {
         fs::write(&path, fixtures::TRAVERSAL).unwrap();
         assert!(open(&path).is_err());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn payload_check_detects_crc_mismatch_outside_metadata() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("resource.zip");
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        writer
+            .start_file(
+                "ordinary-resource.txt",
+                zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+        writer.write_all(b"ordinary payload").unwrap();
+        drop(writer.finish().unwrap());
+        assert_eq!(verify_payloads(&path).unwrap(), (1, 16));
+        let mut data = fs::read(&path).unwrap();
+        let offset = data
+            .windows(16)
+            .position(|b| b == b"ordinary payload")
+            .unwrap();
+        data[offset] ^= 1;
+        fs::write(&path, &data).unwrap();
+        assert!(open(&path).is_ok());
+        assert!(verify_payloads(&path).is_err());
     }
     #[test]
     fn invalid_zip_is_rejected() {

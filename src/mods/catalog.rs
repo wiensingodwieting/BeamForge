@@ -16,6 +16,7 @@ const MAX_MODS: usize = 4096;
 const MAX_DIRECTORY_ENTRIES: usize = 100_000;
 const MAX_INDEX_PATHS: usize = 500_000;
 const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CATALOG_TEXT_BYTES: usize = 24 * 1024 * 1024;
 
 pub(crate) type Index = HashMap<String, Vec<String>>;
 pub(crate) struct Catalog {
@@ -64,6 +65,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
     let mut index = Index::new();
     let mut bytes = 0usize;
     let mut paths = 0usize;
+    let mut text_bytes = 0usize;
     for (number, entry) in fs::read_dir(storage)
         .map_err(|e| e.to_string())?
         .enumerate()
@@ -107,11 +109,29 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut item = parse_mod_zip(&path, mtime, meta.len(), &mut zip)?;
+        text_bytes = text_bytes.saturating_add(
+            [
+                &item.filename,
+                &item.title,
+                &item.author,
+                &item.category,
+                &item.map_path,
+                &item.size_str,
+            ]
+            .iter()
+            .map(|s| s.capacity())
+            .sum::<usize>(),
+        );
+        if text_bytes > MAX_CATALOG_TEXT_BYTES {
+            return Err(
+                "Catalog metadata exceeds text budget; narrow the storage collection".into(),
+            );
+        }
         let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
         let mut resources = Vec::new();
         for i in 0..zip.len() {
             cancelled(cancel)?;
-            let entry = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+            let entry = zip.by_index_data(i).map_err(|e| e.to_string())?;
             let name = entry.name().map_err(|e| e.to_string())?;
             if let Some(resource) = resource_name(&name) {
                 paths = paths.saturating_add(1);

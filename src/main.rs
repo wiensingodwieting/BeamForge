@@ -12,6 +12,53 @@ mod worker;
 slint::include_modules!();
 
 fn main() -> std::process::ExitCode {
+    // Read-only diagnostics bypass GUI, profile/config initialization and the
+    // single-instance socket. Do not use these commands as a trust decision.
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        let mode = mode.to_str();
+        if !matches!(mode, Some("--check-archive" | "--verify-archive")) {
+            eprintln!("Usage: beamforge [--check-archive PATH | --verify-archive PATH]");
+            return std::process::ExitCode::FAILURE;
+        }
+        let Some(path) = args.next() else {
+            eprintln!("Missing ZIP path");
+            return std::process::ExitCode::FAILURE;
+        };
+        if args.next().is_some() {
+            eprintln!("Expected exactly one ZIP path");
+            return std::process::ExitCode::FAILURE;
+        }
+        let path = std::path::Path::new(&path);
+        let result = if mode == Some("--check-archive") {
+            mods::archive::open(path).map(|archive| {
+                format!(
+                    "STRUCTURE OK: {} entries; payloads not verified",
+                    archive.len()
+                )
+            })
+        } else {
+            mods::archive::verify_payloads(path).map(|(entries, bytes)| {
+                format!("PAYLOAD CHECK OK: {entries} entries; {bytes} decoded bytes")
+            })
+        };
+        #[cfg(target_os = "linux")]
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            if let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:")) {
+                eprintln!("{peak}");
+            }
+        }
+        return match result {
+            Ok(message) => {
+                println!("{message}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Archive rejected: {error:?}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // Keep the guard alive until the GUI and its state have been dropped.
     #[cfg(target_os = "linux")]
     let _instance_guard = match platform::instance::acquire() {

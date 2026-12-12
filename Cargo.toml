@@ -12,7 +12,7 @@ slint = "1.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
 rfd = "0.15"
-zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.5.1", default-features = false, features = ["deflate-flate2"] }
 tempfile = "3.27.0"
 toml_edit = "0.25.19"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }

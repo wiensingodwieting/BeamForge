@@ -14,7 +14,7 @@ pub(crate) fn extract_zip_preview(
     let mut best_priority = 0i32;
 
     for i in 0..archive.len() {
-        if let Ok(entry) = archive.by_index(i) {
+        if let Ok(entry) = archive.by_index_data(i) {
             if let Ok(entry_name) = entry.name() {
                 let name = entry_name.to_lowercase();
                 if name.starts_with("__macosx") || name.ends_with('/') {

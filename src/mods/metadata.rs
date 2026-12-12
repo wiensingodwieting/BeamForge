@@ -67,11 +67,19 @@ pub(crate) fn normalize_category(cat: &str) -> String {
     }
 }
 
+fn display_field(value: &str) -> String {
+    value
+        .chars()
+        .take(256)
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
+}
+
 pub(crate) fn parse_mod_zip(
     path: &Path,
     mtime: u64,
     size_bytes: u64,
-    archive: &mut zip::ZipArchive<std::fs::File>,
+    archive: &mut archive::Archive,
 ) -> Result<ModMeta, String> {
     let filename = path
         .file_name()
@@ -100,7 +108,7 @@ pub(crate) fn parse_mod_zip(
             let mut is_vehicle = false;
 
             for i in 0..archive.len() {
-                if let Ok(file) = archive.by_index_raw(i) {
+                if let Ok(file) = archive.by_index_data(i) {
                     if let Ok(name) = file.name() {
                         if name.starts_with("levels/") {
                             is_level = true;
@@ -134,7 +142,7 @@ pub(crate) fn parse_mod_zip(
             let mut inspected = 0;
             for i in 0..archive.len() {
                 let is_info = {
-                    if let Ok(f) = archive.by_index_raw(i) {
+                    if let Ok(f) = archive.by_index_data(i) {
                         if let Ok(name) = f.name() {
                             name.ends_with("/info.json")
                                 || name == "info.json"
@@ -211,8 +219,8 @@ pub(crate) fn parse_mod_zip(
     }
 
     // These strings are displayed in the UI; prevent metadata from inflating the catalog.
-    let title = title.chars().take(512).collect();
-    let author = author.chars().take(512).collect();
+    let title = display_field(&title);
+    let author = display_field(&author);
     Ok(ModMeta {
         filename,
         title,
@@ -229,8 +237,16 @@ pub(crate) fn parse_mod_zip(
 
 #[cfg(test)]
 mod mod_name_tests {
-    use super::clean_mod_name;
+    use super::{clean_mod_name, display_field};
 
+    #[test]
+    fn displayed_metadata_is_bounded_and_control_characters_replaced() {
+        let value = format!("a\nb{}", "界".repeat(500));
+        let output = display_field(&value);
+        assert_eq!(output.chars().count(), 256);
+        assert!(output.starts_with("a\u{fffd}b"));
+        assert!(!output.chars().any(char::is_control));
+    }
     #[test]
     fn preserves_unicode_without_hash() {
         assert_eq!(clean_mod_name("модмашина.zip"), "модмашина");
