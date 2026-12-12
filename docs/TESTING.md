@@ -13,12 +13,13 @@ random Cargo binaries globally to work around a failed shell evaluation.
 These recipes stop on the first failed command. Audit databases may need network
 access. A failed or skipped command is not a passing check. Run commands individually
 for a complete failure report. The release recipe is a preliminary gate, not a
-certification of safety; license policy, fuzzing, coverage, Miri, Loom and real
-functional regression tests are future work.
+certification of safety. See [SECURITY-TESTING.md](SECURITY-TESTING.md) for the
+opt-in deterministic smoke, coverage-guided fuzzing, coverage and mutation workflow.
+Miri, Loom, license policy and full functional regression tests remain separate work.
 
-The integration tests currently test the infrastructure itself, not the BeamForge
-backend. They use unique TempDir roots, a fixed shell child and a loopback TCP
-fixture with an OS-selected port. They do not invoke BeamMP, change the process
+The infrastructure integration tests use unique TempDir roots, a fixed shell
+child and a loopback TCP fixture with an OS-selected port. The archive CLI tests
+exercise the built binary against synthetic files. They do not invoke BeamMP, change the process
 working directory globally, or read local application configuration. Do not run
 destructive backend operations on real data. Future tests must inject explicit
 sandbox paths and owned process handles; never exercise global pkill against the
