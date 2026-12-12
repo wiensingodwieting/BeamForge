@@ -24,6 +24,14 @@ pub(super) fn server_command(bin: &Path) -> Result<Command, String> {
     }
 }
 
+fn is_beammp_comm(name: &[u8]) -> bool {
+    // Linux comm is truncated to 15 bytes. Official binaries can carry
+    // distribution/version suffixes. Detection is intentionally conservative.
+    name.strip_suffix(b"\n")
+        .unwrap_or(name)
+        .starts_with(b"BeamMP-Server")
+}
+
 pub(super) fn ensure_no_external_server() -> Result<(), String> {
     // Called only before user-initiated file mutations / start, never on a UI timer.
     let entries = fs::read_dir("/proc").map_err(|e| format!("Cannot inspect processes: {e}"))?;
@@ -37,13 +45,13 @@ pub(super) fn ensure_no_external_server() -> Result<(), String> {
             continue;
         }
         match fs::read(entry.path().join("comm")) {
-            Ok(name) if name.strip_suffix(b"\n").unwrap_or(&name) == b"BeamMP-Server" => {
+            Ok(name) if is_beammp_comm(&name) => {
                 return Err(
                     "An external BeamMP-Server process is present; stop it yourself first".into(),
                 );
             }
             Ok(_) => (),
-            Err(e) if e.kind() == ErrorKind::NotFound => (), // process exited during scan
+            Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {} // process exited during scan
             Err(e) => {
                 return Err(format!(
                     "Cannot inspect process {}: {e}",
@@ -123,4 +131,12 @@ fn file_manager_uri_encodes_special_characters() {
         file_uri(Path::new("/tmp/a b'[#].zip")),
         "file:///tmp/a%20b%27%5B%23%5D.zip"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn beammp_comm_includes_truncated_distribution_suffix() {
+    assert!(is_beammp_comm(b"BeamMP-Server\n"));
+    assert!(is_beammp_comm(b"BeamMP-Server.d\n"));
+    assert!(!is_beammp_comm(b"unrelated\n"));
 }

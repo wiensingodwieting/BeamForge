@@ -216,6 +216,7 @@ export component AppWindow inherits Window {
     in-out property <int> inactive_count: 0;
     in-out property <string> total_size_str: "0 B";
     in-out property <bool> server_running: false;
+    in-out property <int> server_stop_phase: 0;
     in-out property <bool> show_settings: false;
     in-out property <bool> show_new_profile_input: false;
     in-out property <bool> show_console: false;
@@ -254,7 +255,7 @@ export component AppWindow inherits Window {
     callback previous_page();
     callback next_page();
     callback apply_mods();
-    callback toggle_server();
+    callback toggle_server(int);
     callback open_server_config();
     callback toggle_console();
     callback clear_console();
@@ -613,12 +614,12 @@ export component AppWindow inherits Window {
                                     background: root.server_running ? (start_touch.has-hover ? #b91c1c : #991b1b) : (start_touch.has-hover ? #2563eb : #1d4ed8);
 
                                     start_touch := TouchArea {
-                                        enabled: root.server_running || root.catalog_ready;
-                                        clicked => { root.toggle_server(); }
+                                        enabled: root.server_running ? (root.server_stop_phase == 0 || root.server_stop_phase == 2) : root.catalog_ready;
+                                        clicked => { root.toggle_server(root.server_running ? (root.server_stop_phase == 2 ? 2 : 1) : 0); }
                                     }
 
                                     Text {
-                                        text: root.server_running ? "STOP SERVER" : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG");
+                                        text: root.server_running ? (root.server_stop_phase == 0 ? "STOP SERVER" : (root.server_stop_phase == 1 ? "STOPPING..." : (root.server_stop_phase == 2 ? "FORCE STOP" : (root.server_stop_phase == 3 ? "FORCE SENT" : "PIPES ACTIVE")))) : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG");
                                         color: #ffffff;
                                         font-size: 11px;
                                         font-weight: 700;
@@ -1075,7 +1076,7 @@ export component AppWindow inherits Window {
 
                         cmd_input := LineEdit {
                             placeholder-text: root.server_running ? "Enter server command (status, kick, say, etc.)..." : "Start server to send commands...";
-                            enabled: root.server_running;
+                            enabled: root.server_running && root.server_stop_phase == 0;
                             horizontal-stretch: 1;
                             accepted => {
                                 root.send_console_command(self.text);
@@ -1085,7 +1086,7 @@ export component AppWindow inherits Window {
 
                         Button {
                             text: "Send";
-                            enabled: root.server_running;
+                            enabled: root.server_running && root.server_stop_phase == 0;
                             clicked => {
                                 root.send_console_command(cmd_input.text);
                                 cmd_input.text = "";

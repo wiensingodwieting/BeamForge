@@ -662,7 +662,7 @@ impl AppState {
     }
 
     pub(crate) fn is_server_running(&self) -> bool {
-        self.server.is_active()
+        self.server.is_busy()
     }
 
     pub(crate) fn ensure_server_idle(&self) -> Result<(), String> {
@@ -730,6 +730,7 @@ impl AppState {
 
         let running = self.is_server_running();
         ui.set_server_running(running);
+        ui.set_server_stop_phase(self.server.stop_phase());
 
         ui.set_presets(ModelRc::new(VecModel::from(self.presets.clone())));
 

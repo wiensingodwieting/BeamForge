@@ -27,6 +27,14 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 Catalog scans and Apply/Start inspect ZIP structure under explicit metadata limits; they do not fully decode or authenticate every resource. See [archive checks and compatibility limits](docs/ARCHIVE-CHECKS.md) for the separate read-only payload verification command, resource limits and known limitations.
 
+## Server shutdown (Linux)
+
+**Stop server** requests BeamMP's console `exit` command; normal commands are
+then refused. After 10 seconds, **Force stop** becomes available if the managed
+process session has not stopped. Force stop can lose unsaved state. BeamForge
+never automatically escalates to a process-name kill. See [server lifecycle and
+limitations](docs/SERVER-LIFECYCLE.md).
+
 ## Installation & Running
 
 ### Pre-built binary (Recommended)

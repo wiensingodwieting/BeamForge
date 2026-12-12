@@ -102,6 +102,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     if ui.get_server_running() != running {
                         ui.set_server_running(running);
                     }
+                    let phase = st.server.stop_phase();
+                    if ui.get_server_stop_phase() != phase {
+                        ui.set_server_stop_phase(phase);
+                    }
                     if logs_updated && st.show_console {
                         ui.set_console_text(st.server_logs.join("\n").into());
                     }
@@ -476,17 +480,25 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
-        ui.on_toggle_server(move || {
+        ui.on_toggle_server(move |action| {
             let mut st = state.borrow_mut();
-            if st.is_server_running() {
-                match st.server.request_stop() {
-                    Ok(()) => show_toast(
-                        &ui_weak,
-                        "Stop requested; awaiting process exit".into(),
-                        false,
-                    ),
+            if action == 1 || action == 2 {
+                let (result, message) = if action == 2 {
+                    (st.server.force_stop(), "Force stop requested; unsaved state may be lost")
+                } else {
+                    (st.server.request_stop(), "Graceful stop requested; waiting up to 10 seconds")
+                };
+                match result {
+                    Ok(()) => show_toast(&ui_weak, message.into(), false),
                     Err(e) => show_toast(&ui_weak, e, true),
                 }
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_server_stop_phase(st.server.stop_phase());
+                }
+                return;
+            }
+            if action != 0 {
+                show_toast(&ui_weak, "Invalid server action".into(), true);
                 return;
             }
             if let Err(e) = st.ensure_server_idle() {
@@ -537,6 +549,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             }
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_server_running(st.is_server_running());
+                ui.set_server_stop_phase(st.server.stop_phase());
                 ui.set_console_text(st.server_logs.join("\n").into());
             }
         });

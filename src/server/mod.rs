@@ -1,18 +1,25 @@
-//! Own exactly one child. UI polling never reads or writes process pipes.
+//! Own one direct child and, on Linux, its private process session.
+//! UI polling never reads or writes process pipes.
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc::{self, Receiver, SyncSender, TrySendError},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     Arc,
 };
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 const LOG_QUEUE: usize = 256;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_COMMAND_BYTES: usize = 4096;
 const COMMAND_QUEUE: usize = 16;
 const POLL_BUDGET: usize = 64;
+const STOP_GRACE: Duration = Duration::from_secs(10);
+const WORKER_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 pub(crate) struct Supervisor {
@@ -21,7 +28,11 @@ pub(crate) struct Supervisor {
     logs: Option<Receiver<String>>,
     dropped: Arc<AtomicUsize>,
     workers: Vec<JoinHandle<()>>,
-    stopping: bool,
+    stop_requested: Arc<AtomicBool>,
+    stop_since: Option<Instant>,
+    force_sent: bool,
+    #[cfg(target_os = "linux")]
+    descendants_reported: bool,
     poll_failed: bool,
 }
 
@@ -30,8 +41,12 @@ impl Supervisor {
         self.child.is_some()
     }
 
+    pub(crate) fn is_busy(&self) -> bool {
+        self.is_active() || self.workers.iter().any(|worker| !worker.is_finished())
+    }
+
     pub(crate) fn can_start(&self) -> Result<(), String> {
-        if self.is_active() || self.workers.iter().any(|worker| !worker.is_finished()) {
+        if self.is_busy() {
             return Err("Previous server or pipe workers still active; stop the server and close any inherited pipes first".into());
         }
         Ok(())
@@ -39,6 +54,8 @@ impl Supervisor {
 
     pub(crate) fn start(&mut self, mut cmd: Command) -> Result<(), String> {
         self.can_start()?;
+        #[cfg(target_os = "linux")]
+        linux::private_session(&mut cmd);
         self.workers.clear();
         let (log_tx, log_rx) = mpsc::sync_channel(LOG_QUEUE);
         let (command_tx, command_rx) = mpsc::sync_channel::<String>(COMMAND_QUEUE);
@@ -54,7 +71,13 @@ impl Supervisor {
         self.child = Some(child);
         self.logs = Some(log_rx);
         self.dropped = Arc::new(AtomicUsize::new(0));
-        self.stopping = false;
+        self.stop_requested = Arc::new(AtomicBool::new(false));
+        self.stop_since = None;
+        self.force_sent = false;
+        #[cfg(target_os = "linux")]
+        {
+            self.descendants_reported = false;
+        }
         self.poll_failed = false;
         let setup = (|| -> io::Result<()> {
             if let Some(out) = stdout {
@@ -67,22 +90,14 @@ impl Supervisor {
             }
             if let Some(mut input) = stdin {
                 let dropped = self.dropped.clone();
+                let stop_requested = self.stop_requested.clone();
                 self.workers.push(
                     thread::Builder::new()
                         .name("beamforge-stdin".into())
                         .spawn(move || {
-                            while let Ok(command) = command_rx.recv() {
-                                if let Err(e) =
-                                    writeln!(input, "{command}").and_then(|_| input.flush())
-                                {
-                                    emit(
-                                        &log_tx,
-                                        &dropped,
-                                        format!("--- Command write failed: {e} ---"),
-                                    );
-                                    break;
-                                }
-                            }
+                            command_writer(&mut input, command_rx, &stop_requested, |line| {
+                                emit(&log_tx, &dropped, line);
+                            });
                         })?,
                 );
                 self.commands = Some(command_tx);
@@ -98,20 +113,49 @@ impl Supervisor {
         Ok(())
     }
 
+    // 0 = normal, 1 = graceful shutdown pending, 2 = explicit force available,
+    // 3 = force sent, 4 = inherited pipes still active. A rapid click is not SIGKILL.
+    pub(crate) fn stop_phase(&self) -> i32 {
+        if !self.is_active() && self.is_busy() {
+            4
+        } else if self.force_sent {
+            3
+        } else if let Some(since) = self.stop_since {
+            if since.elapsed() >= STOP_GRACE {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn request_stop(&mut self) -> Result<(), String> {
+        if !self.is_active() {
+            return Err("No managed server".into());
+        }
+        if self.stop_since.is_none() {
+            // Independent of the bounded command queue; no I/O on the UI thread.
+            self.stop_requested.store(true, Ordering::Release);
+            self.stop_since = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn force_stop(&mut self) -> Result<(), String> {
+        if self.stop_phase() != 2 {
+            return Err("Force stop is available only after the graceful timeout".into());
+        }
         let child = self.child.as_mut().ok_or("No managed server")?;
-        if self.stopping {
-            return Ok(());
-        }
-        // Keep ownership if termination fails. Never use a process name or a PID lookup.
-        match child.kill() {
-            Ok(()) => (),
-            Err(e) => match child.try_wait() {
-                Ok(Some(_)) => (),
-                _ => return Err(format!("Cannot stop owned server: {e}")),
-            },
-        }
-        self.stopping = true;
+        #[cfg(target_os = "linux")]
+        linux::kill_session_group(child)
+            .map_err(|e| format!("Cannot stop owned process group: {e}"))?;
+        #[cfg(not(target_os = "linux"))]
+        child
+            .kill()
+            .map_err(|e| format!("Cannot stop owned process: {e}"))?;
+        self.force_sent = true;
         self.commands = None;
         Ok(())
     }
@@ -123,7 +167,7 @@ impl Supervisor {
         {
             return Err("Invalid or oversized server command".into());
         }
-        if self.stopping || !self.is_active() {
+        if self.stop_since.is_some() || !self.is_active() {
             return Err("No active managed server accepting commands".into());
         }
         self.commands
@@ -139,12 +183,17 @@ impl Supervisor {
     pub(crate) fn poll(&mut self) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
+            #[cfg(target_os = "linux")]
+            let result = linux::poll_child(child, &mut self.descendants_reported, &mut lines);
+            #[cfg(not(target_os = "linux"))]
+            let result = child.try_wait();
+            match result {
                 Ok(Some(status)) => {
                     lines.push(format!("--- Managed server exited: {status} ---"));
                     self.child = None; // try_wait reaped it
                     self.commands = None;
-                    self.stopping = false;
+                    self.stop_since = None;
+                    self.force_sent = false;
                     self.poll_failed = false;
                 }
                 Ok(None) => self.poll_failed = false,
@@ -174,20 +223,63 @@ impl Supervisor {
         lines
     }
 
-    // Called after the UI event loop exits. Only waits after termination was
-    // requested successfully; failures remain visible to the caller.
+    // An unexpected event-loop exit must not silently escalate to SIGKILL.
+    // Bound the wait; never wait() or join() on a potentially stuck process.
     pub(crate) fn shutdown(&mut self) -> Result<(), String> {
         if self.is_active() {
             self.request_stop()?;
-            if let Some(child) = self.child.as_mut() {
-                child
-                    .wait()
-                    .map_err(|e| format!("Cannot reap server: {e}"))?;
-            }
-            self.child = None;
         }
-        self.commands = None;
-        Ok(())
+        let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(2);
+        loop {
+            let _ = self.poll();
+            if self.can_start().is_ok() {
+                self.commands = None;
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("Shutdown incomplete; no automatic force stop. Check the server and inherited pipes manually".into());
+            }
+            thread::sleep(WORKER_POLL);
+        }
+    }
+}
+
+// A stop request has priority over queued user commands. A write already in
+// progress may block in the worker; the UI remains able to request force stop.
+fn command_writer(
+    input: &mut impl Write,
+    commands: Receiver<String>,
+    stop: &AtomicBool,
+    mut report: impl FnMut(String),
+) {
+    loop {
+        let requested = stop.load(Ordering::Acquire);
+        let next = if requested {
+            None
+        } else {
+            match commands.recv_timeout(WORKER_POLL) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) if !stop.load(Ordering::Acquire) => break,
+                Err(RecvTimeoutError::Disconnected) => None,
+            }
+        };
+        let stopping = requested || stop.load(Ordering::Acquire);
+        let command = if stopping {
+            "exit"
+        } else if let Some(ref command) = next {
+            command
+        } else {
+            continue;
+        };
+        if let Err(e) = writeln!(input, "{command}").and_then(|_| input.flush()) {
+            report(format!("--- Command write failed: {e} ---"));
+            break;
+        }
+        if stopping {
+            report("--- Graceful exit command sent; waiting for process termination ---".into());
+            break;
+        }
     }
 }
 
@@ -298,37 +390,147 @@ mod tests {
     // The normal test run does not sleep or spawn another process here.
     #[test]
     fn fixture_child() {
-        if std::env::var_os("BEAMFORGE_TEST_CHILD").is_some_and(|v| v == "1") {
-            thread::sleep(std::time::Duration::from_secs(30));
+        match std::env::var("BEAMFORGE_TEST_CHILD").as_deref() {
+            Ok("1") => thread::sleep(Duration::from_secs(30)),
+            Ok("graceful") => {
+                use std::io::BufRead;
+                for line in io::stdin().lock().lines() {
+                    if line.unwrap() == "exit" {
+                        std::fs::write(
+                            std::env::var_os("BEAMFORGE_TEST_MARKER").unwrap(),
+                            b"graceful",
+                        )
+                        .unwrap();
+                        return;
+                    }
+                }
+                panic!("stdin closed before exit command");
+            }
+            _ => (),
         }
+    }
+
+    fn fixture(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", "server::tests::fixture_child", "--nocapture"])
+            .env("BEAMFORGE_TEST_CHILD", mode);
+        cmd
+    }
+
+    fn wait_idle(server: &mut Supervisor, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            server.poll();
+            if server.can_start().is_ok() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn force_cleanup(server: &mut Supervisor) {
+        if server.is_active() && !server.force_sent {
+            server.stop_since = Some(Instant::now() - STOP_GRACE);
+            let _ = server.force_stop();
+        }
+        let _ = wait_idle(server, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn stop_command_has_priority_even_with_full_queue() {
+        let (tx, rx) = mpsc::sync_channel(COMMAND_QUEUE);
+        for _ in 0..COMMAND_QUEUE {
+            tx.try_send("status".into()).unwrap();
+        }
+        let mut output = Vec::new();
+        command_writer(&mut output, rx, &AtomicBool::new(true), |_| {});
+        assert_eq!(output.as_slice(), b"exit\n");
+    }
+
+    #[test]
+    fn graceful_exit_writes_marker_and_disallows_early_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("saved");
+        let mut cmd = fixture("graceful");
+        cmd.env("BEAMFORGE_TEST_MARKER", &marker);
+        let mut server = Supervisor::default();
+        server.start(cmd).unwrap();
+        let result = (|| -> Result<bool, String> {
+            server.request_stop()?;
+            let early_force_refused = server.force_stop().is_err();
+            let command_refused = server.send_command("status".into()).is_err();
+            Ok(early_force_refused
+                && command_refused
+                && wait_idle(&mut server, Duration::from_secs(5))
+                && std::fs::read(&marker).is_ok_and(|bytes| bytes.as_slice() == b"graceful"))
+        })();
+        force_cleanup(&mut server);
+        assert!(result.unwrap());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leader_exit_with_inherited_pipes_blocks_restart_until_group_stops() {
+        check_remaining_group("sleep 30 & exit 0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn leader_exit_without_inherited_pipes_still_blocks_restart() {
+        check_remaining_group("sleep 30 </dev/null >/dev/null 2>&1 & exit 0");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_remaining_group(script: &str) {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", script]);
+        let mut server = Supervisor::default();
+        server.start(cmd).unwrap();
+        let result = (|| -> Result<bool, String> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !server.descendants_reported && Instant::now() < deadline {
+                server.poll();
+                thread::sleep(Duration::from_millis(20));
+            }
+            let retained = server.descendants_reported && server.can_start().is_err();
+            server.request_stop()?;
+            server.stop_since = Some(Instant::now() - STOP_GRACE);
+            server.force_stop()?;
+            Ok(retained && wait_idle(&mut server, Duration::from_secs(5)))
+        })();
+        force_cleanup(&mut server);
+        assert!(result.unwrap());
     }
 
     #[test]
     fn stop_only_owned_process() {
-        fn fixture() -> Command {
-            let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "server::tests::fixture_child", "--nocapture"])
-                .env("BEAMFORGE_TEST_CHILD", "1");
-            cmd
-        }
         let mut server = Supervisor::default();
-        let mut foreign = fixture()
+        let mut foreign = fixture("1")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let result = (|| {
-            server.start(fixture())?;
+            server.start(fixture("1"))?;
             let second_start_refused = server.can_start().is_err();
             server.request_stop()?;
+            server.stop_since = Some(Instant::now() - STOP_GRACE);
+            server.poll();
+            let not_automatically_forced = server.is_active() && server.stop_phase() == 2;
+            server.force_stop()?;
             server.shutdown()?;
             Ok::<_, String>(
-                second_start_refused && foreign.try_wait().map_err(|e| e.to_string())?.is_none(),
+                second_start_refused
+                    && not_automatically_forced
+                    && foreign.try_wait().map_err(|e| e.to_string())?.is_none(),
             )
         })();
         let _ = foreign.kill();
         let _ = foreign.wait();
-        let _ = server.shutdown();
+        force_cleanup(&mut server);
         assert!(result.unwrap());
         assert!(!server.is_active());
     }
