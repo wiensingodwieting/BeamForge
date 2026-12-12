@@ -14,8 +14,9 @@ in-memory settings only after the file was saved successfully.
 Settings are staged beside the original, synced and atomically published; if the
 original changed since load the write is refused. This is optimistic concurrency
 checking, not an inter-process lock or protection from an attacker who can mutate
-the same directory between checks. Directory-entry power-loss durability of
-settings is not guaranteed. Linux uses O_NOFOLLOW/O_NONBLOCK for leaf reads.
+the same directory between checks. Linux syncs the parent directory after publishing settings. An error after
+publication means the result may already be visible; restart and inspect it.
+Actual power-loss durability is not yet verified. Linux uses O_NOFOLLOW/O_NONBLOCK for leaf reads.
 Windows ACL and path-race behavior still require native tests. XDG/AppData data
 migration is not part of this change.
 
@@ -71,9 +72,9 @@ not full multi-file atomicity, and not protection against hostile concurrent
 modification by another process of the same user. Complete TOCTOU protection,
 strong source identity (including after deployment), legacy migration tooling, and Windows deployment remain open.
 
-PATCH-0011 adds a metadata-based stale archive check before Apply/Start/Delete,
+PATCH-0011 adds a metadata-based stale archive check before Apply/Start,
 not a cryptographic content guarantee. Refresh after replacing an archive.
-Apply/Start/Delete and server-config save also refuse a changed config.json.
+Apply/Start and server-config save also refuse a changed config.json.
 Profiles exceeding 2 MiB or 4096 entries, or containing invalid archive names,
 are refused; malformed existing profiles are preserved on save.
 
@@ -88,8 +89,48 @@ process may occupy the socket name and deny startup. Do not bypass the guard.
 The guard is not inherited as a server lifetime lock; a surviving server after
 a crash still requires the existing external-process preflight.
 
-File opens on Linux compare metadata before and after opening, and deletion
-rechecks the scanned archive stamp inside the deployment transaction lock
-just before unlink. External writers can still race the final check; neither
-this nor metadata stamps guarantee immutable content. Windows is not changed
-into a supported deployment backend.
+File opens on Linux compare metadata before and after opening. External
+writers can still race the final check; metadata stamps do not guarantee
+immutable content. Windows is not changed into a supported deployment backend.
+
+## PATCH-0012: profile and archive safety
+
+- Archive deletion is disabled in both the GUI and backend. A manifest for the
+  current Target cannot prove that older Targets do not reference a ZIP. Do
+  not move archives to a trash folder as a substitute for deactivating them:
+  that would also break links. Use a separate reviewed maintenance procedure.
+- No profile is selected automatically on startup. Select or create one to
+  edit/apply it. Save changes only to the selected profile; Apply never saves a
+  profile implicitly. Start checks the last applied manifest, not the draft;
+  it refuses missing/changed archives, invalid links, legacy storage links and
+  pending deployment markers. Existing foreign target files are still not
+  managed by BeamForge. Start requires the configured target to resolve to
+  the server working directory's `Resources/Client`. Wrappers that change this
+  working directory are outside the supported configuration.
+- Missing/rejected archives can be removed explicitly from the draft with
+  Remove missing. Save and Apply separately. No files are deleted by this action.
+- Profile writes compare exact loaded bytes and refuse missing/changed files.
+  Before replacing a profile, BeamForge writes and syncs a private backup under
+  `profiles/.beamforge-profile-backup-*/<profile>.json`. Archiving the selected
+  profile requires confirmation, keeps a copy and moves the original to
+  `archived-original` in the same backup directory. Archiving does not change
+  the deployed links. Backups are not automatically pruned.
+- To restore a profile: close BeamForge, back up the entire profiles directory,
+  inspect the chosen backup JSON, then copy it to a **new, unused** profile
+  filename in `profiles/` (do not overwrite a current profile). Restart and
+  select it. Do not copy `archived-original` if it is a link or nonregular file.
+- If a `profiles/.<name>.json.pending` directory exists, do not delete it blindly.
+  Close BeamForge and other writers, back up the directory and inspect the
+  current JSON, staged `new` file (if present), and backups. After confirming
+  a valid profile is restored, move the pending directory to a separate backup
+  location before restarting. An I/O error after publication or cleanup is
+  an uncertain outcome, not proof that nothing changed.
+- Linux now syncs profile/config parent directories and the target after
+  transaction marker cleanup. This improves crash durability but does not
+  establish power-loss guarantees without VM/filesystem testing.
+
+These measures assume trusted private directories and cooperative writers.
+They do not pin all ancestor directories or prevent arbitrary same-user races,
+changes to a hard-linked ZIP, or a server launched externally after preflight.
+Full BF-05/BF-06 testing and additional containment remain open. ZIP resource
+limits, GUI blocking I/O and graceful server shutdown are separate work.

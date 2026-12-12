@@ -158,14 +158,28 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         let ui_weak = ui.as_weak();
         ui.on_delete_preset_by_name(move |name| {
-            let mut st = state.borrow_mut();
-            if let Err(e) = st.delete_preset_by_name(&name) {
-                show_toast(&ui_weak, format!("Delete profile failed: {e}"), true);
+            if state.borrow().current_preset != name.as_str() {
+                show_toast(&ui_weak, "Select the profile before archiving".into(), true);
                 return;
             }
-            if let Some(ui) = ui_weak.upgrade() {
-                st.sync_ui(&ui);
-                show_toast(&ui_weak, format!("Deleted profile '{}'", name), false);
+            let answer = rfd::MessageDialog::new()
+                .set_title("Archive profile")
+                .set_description(format!("Archive profile '{}' ? The saved file will be backed up. Unsaved selection changes will be discarded; deployed mods will not change.", name))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if answer != rfd::MessageDialogResult::Yes {
+                return;
+            }
+            let mut st = state.borrow_mut();
+            match st.delete_preset_by_name(&name) {
+                Ok(backup) => {
+                    eprintln!("Archived profile backup: {}", backup.display());
+                    if let Some(ui) = ui_weak.upgrade() {
+                        st.sync_ui(&ui);
+                    }
+                    show_toast(&ui_weak, "Profile archived; backup in profiles/.beamforge-profile-backup-*".into(), false);
+                }
+                Err(e) => show_toast(&ui_weak, format!("Archive profile failed: {e}"), true),
             }
         });
     }
@@ -186,20 +200,34 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 show_toast(&ui_weak, "Invalid or existing profile name".into(), true);
                 return;
             }
+            if st.profile_load_failed {
+                show_toast(
+                    &ui_weak,
+                    "Select a valid profile or restart before creating a profile".into(),
+                    true,
+                );
+                return;
+            }
             let mut mods: Vec<&String> = st.active_mods.iter().collect();
             mods.sort();
             let result = mods
                 .iter()
                 .try_for_each(|name| filesystem::deployment::validate_name(name))
                 .and_then(|_| serde_json::to_vec_pretty(&mods).map_err(|e| e.to_string()))
-                .and_then(|json| profiles::save(&path, &json, true));
+                .and_then(|json| profiles::save(&path, &json, None));
             if let Err(e) = result {
                 show_toast(&ui_weak, format!("Create profile failed: {e}"), true);
                 return;
             }
-            st.profile_load_failed = false;
             st.scan_presets();
-            st.current_preset = clean_name.clone();
+            if let Err(e) = st.load_preset(&clean_name) {
+                show_toast(
+                    &ui_weak,
+                    format!("Profile created but cannot load it: {e}"),
+                    true,
+                );
+                return;
+            }
             st.show_new_profile_input = false;
             if let Some(ui) = ui_weak.upgrade() {
                 st.sync_ui(&ui);
@@ -348,6 +376,28 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Remove missing entries from the draft only; Save and Apply stay explicit.
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_remove_missing_mods(move || {
+            let mut st = state.borrow_mut();
+            match st.remove_missing_mods() {
+                Ok(count) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        st.sync_mods_ui(&ui);
+                    }
+                    show_toast(
+                        &ui_weak,
+                        format!("Removed {count} missing entries from draft; Save separately"),
+                        false,
+                    );
+                }
+                Err(e) => show_toast(&ui_weak, e, true),
+            }
+        });
+    }
+
     // Page navigation limits the number of decoded thumbnails held by the list model.
     {
         let state = state.clone();
@@ -407,22 +457,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             if let Some(ui) = ui_weak.upgrade() {
                 match st.activate() {
                     Ok(count) => {
-                        if !st.current_preset.is_empty() {
-                            let cur = st.current_preset.clone();
-                            if let Err(e) = st.save_preset_by_name(&cur) {
-                                st.sync_ui(&ui);
-                                show_toast(
-                                    &ui_weak,
-                                    format!("Mods applied, but profile save failed: {e}"),
-                                    true,
-                                );
-                                return;
-                            }
-                        }
                         st.sync_ui(&ui);
                         show_toast(
                             &ui_weak,
-                            format!("Applied! {} managed symlinks in Resources/Client", count),
+                            format!("Applied {count} managed links; profile not saved"),
                             false,
                         );
                     }
@@ -462,22 +500,36 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
-            if let Err(e) = st.activate() {
-                show_toast(
-                    &ui_weak,
-                    format!("Activation error before launch: {e}"),
-                    true,
-                );
-                return;
-            }
+            let result = (|| -> Result<usize, String> {
+                let workdir = cmd.get_current_dir().ok_or("Missing server working directory")?;
+                let expected = workdir.join("Resources/Client").canonicalize().map_err(|e| e.to_string())?;
+                let target = Path::new(&st.config.target_path).canonicalize().map_err(|e| e.to_string())?;
+                if expected != target {
+                    return Err("Target must match the selected server's Resources/Client directory".into());
+                }
+                let storage = Path::new(&st.config.storage_path);
+                let applied = filesystem::deployment::verify_applied(storage, &target)?;
+                st.verify_archives(&applied)?;
+                if filesystem::deployment::verify_applied(storage, &target)? != applied {
+                    return Err("Applied deployment changed during preflight".into());
+                }
+                Ok(applied.len())
+            })();
+            let count = match result {
+                Ok(count) => count,
+                Err(e) => {
+                    show_toast(&ui_weak, format!("Cannot start applied deployment: {e}"), true);
+                    return;
+                }
+            };
             match st.server.start(cmd) {
                 Ok(()) => {
                     st.push_server_log(
-                        "--- Managed process launched; network readiness not checked ---".into(),
+                        format!("--- Managed process launched with {count} applied links; readiness not checked ---"),
                     );
                     show_toast(
                         &ui_weak,
-                        "Process launched; readiness not checked".into(),
+                        format!("Started applied deployment ({count} links); readiness not checked"),
                         false,
                     );
                 }
@@ -722,11 +774,12 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     // Request delete mod (Feature 4)
     {
         let ui_weak = ui.as_weak();
-        ui.on_request_delete_mod(move |name| {
-            if let Some(ui) = ui_weak.upgrade() {
-                ui.set_mod_to_delete(name);
-                ui.set_show_delete_modal(true);
-            }
+        ui.on_request_delete_mod(move |_| {
+            show_toast(
+                &ui_weak,
+                "Archive deletion disabled: older targets may still depend on it".into(),
+                true,
+            );
         });
     }
 

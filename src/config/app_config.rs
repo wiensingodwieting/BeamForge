@@ -109,6 +109,7 @@ impl AppConfigFile {
             temp.persist_noclobber(&self.path)
                 .map_err(|e| format!("Cannot create settings: {}", e.error))?;
         }
+        files::sync_directory(parent).map_err(|e| format!("Settings published, but directory sync failed; restart and inspect config.json: {e}"))?;
         self.original = Some(bytes);
         Ok(())
     }

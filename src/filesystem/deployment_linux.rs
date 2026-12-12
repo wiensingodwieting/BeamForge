@@ -126,6 +126,9 @@ fn locked<T>(target: &Path, f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
             }
         ));
     }
+    sync_dir(target).map_err(|e| {
+        format!("Transaction cleanup sync failed; inspect deployment before retry: {e}")
+    })?;
     result
 }
 
@@ -146,6 +149,53 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
         .open(path)
         .map_err(err)?;
     f.write_all(data).and_then(|_| f.sync_all()).map_err(err)
+}
+
+fn refuse_legacy_links(target: &Path, storage: &Path, old: &Links) -> Result<()> {
+    // Refuse legacy storage links rather than silently leave old mods active.
+    for item in fs::read_dir(target).map_err(err)? {
+        let item = item.map_err(err)?;
+        if item.file_type().map_err(err)?.is_symlink() {
+            let name = item.file_name();
+            let dest = fs::read_link(item.path()).map_err(err)?;
+            let resolved = if dest.is_absolute() {
+                dest
+            } else {
+                target.join(dest)
+            };
+            let in_storage = resolved.starts_with(storage)
+                || resolved
+                    .canonicalize()
+                    .is_ok_and(|p| p.starts_with(storage));
+            if in_storage && !name.to_str().is_some_and(|n| old.contains_key(n)) {
+                return Err(format!(
+                    "Unmanaged storage link: {:?}; migrate manually",
+                    name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// Read-only preflight. The persisted manifest, not the GUI draft, is the
+// authority for Start. A missing manifest requires an explicit first Apply.
+pub(crate) fn verify_applied(storage: &Path, target: &Path) -> Result<HashSet<String>> {
+    let (storage, target) = roots(storage, target)?;
+    if entry(&target.join(LOCK))?.is_some() {
+        return Err("Pending deployment; follow recovery instructions".into());
+    }
+    if entry(&target.join(MANIFEST))?.is_none() {
+        return Err("No applied deployment; select a profile and Apply mods first".into());
+    }
+    let links = read_manifest(&target, &storage)?;
+    for (name, dest) in &links {
+        if source(&storage, name)? != *dest || !matches_link(&target.join(name), dest)? {
+            return Err(format!("Applied archive or link changed: {name}"));
+        }
+    }
+    refuse_legacy_links(&target, &storage, &links)?;
+    Ok(links.into_keys().collect())
 }
 
 pub(crate) fn apply(storage: &Path, target: &Path, active: &HashSet<String>) -> Result<usize> {
@@ -176,29 +226,7 @@ fn apply_inner(
                 return Err(format!("Unmanaged target entry blocks deployment: {name}"));
             }
         }
-        // Refuse legacy storage links rather than silently leave old mods active.
-        for item in fs::read_dir(&target).map_err(err)? {
-            let item = item.map_err(err)?;
-            if item.file_type().map_err(err)?.is_symlink() {
-                let name = item.file_name();
-                let dest = fs::read_link(item.path()).map_err(err)?;
-                let resolved = if dest.is_absolute() {
-                    dest
-                } else {
-                    target.join(dest)
-                };
-                let in_storage = resolved.starts_with(&storage)
-                    || resolved
-                        .canonicalize()
-                        .is_ok_and(|p| p.starts_with(&storage));
-                if in_storage && !name.to_str().is_some_and(|n| old.contains_key(n)) {
-                    return Err(format!(
-                        "Unmanaged storage link: {:?}; migrate manually",
-                        name
-                    ));
-                }
-            }
-        }
+        refuse_legacy_links(&target, &storage, &old)?;
         let old_json = serde_json::to_vec_pretty(&old).map_err(err)?;
         let new_json = serde_json::to_vec_pretty(&new).map_err(err)?;
         if old_json.len() > 4 * 1024 * 1024 || new_json.len() > 4 * 1024 * 1024 {
@@ -296,27 +324,10 @@ fn apply_inner(
     })
 }
 
-pub(crate) fn delete_archive(
-    storage: &Path,
-    target: &Path,
-    name: &str,
-    expected: &crate::platform::files::FileStamp,
-) -> Result<()> {
-    let (storage, target) = roots(storage, target)?;
-    locked(&target, |_| {
-        let src = source(&storage, name)?;
-        let manifest = read_manifest(&target, &storage)?;
-        if manifest.contains_key(name) || entry(&target.join(name))?.is_some() {
-            return Err("Deactivate the mod and resolve target entries before deleting".into());
-        }
-        // Recheck the scan snapshot under the transaction lock, as late as possible.
-        // This is not an atomic compare-and-unlink against external writers.
-        if crate::platform::files::FileStamp::at(&src).map_err(err)? != *expected {
-            return Err("Archive changed before deletion; refresh the library".into());
-        }
-        // Only the exact regular source file; never delete target entries.
-        fs::remove_file(src).map_err(err)
-    })
+pub(crate) fn delete_archive(_: &Path, _: &Path, _: &str) -> Result<()> {
+    // A single target manifest cannot prove an archive is unreferenced by
+    // previously configured targets. No unlink or move is safe here.
+    Err("Archive deletion disabled: earlier targets may still depend on it".into())
 }
 
 #[cfg(test)]
@@ -331,25 +342,54 @@ mod tests {
         (tmp, s, t)
     }
     fn delete_current(storage: &Path, target: &Path, name: &str) -> Result<()> {
-        validate_name(name)?;
-        let stamp = crate::platform::files::FileStamp::at(&storage.join(name)).map_err(err)?;
-        delete_archive(storage, target, name, &stamp)
+        delete_archive(storage, target, name)
     }
     #[test]
-    fn deletion_refuses_replaced_archive_under_lock() {
+    fn deletion_preserves_replaced_archive() {
         let (_tmp, s, t) = dirs();
         let path = s.join("a.zip");
         fs::write(&path, b"old").unwrap();
-        let stamp = crate::platform::files::FileStamp::at(&path).unwrap();
         fs::write(s.join("replacement"), b"new contents").unwrap();
         fs::rename(s.join("replacement"), &path).unwrap();
-        assert!(delete_archive(&s, &t, "a.zip", &stamp).is_err());
+        assert!(delete_archive(&s, &t, "a.zip").is_err());
         assert_eq!(fs::read(&path).unwrap(), b"new contents");
         assert!(!t.join(LOCK).exists());
     }
     fn names(n: &[&str]) -> HashSet<String> {
         n.iter().map(|x| x.to_string()).collect()
     }
+    #[test]
+    fn previous_target_archive_cannot_be_deleted_from_new_target() {
+        let (_tmp, s, t) = dirs();
+        let other = t.with_file_name("other-target");
+        fs::create_dir(&other).unwrap();
+        fs::write(s.join("a.zip"), b"keep").unwrap();
+        apply(&s, &t, &names(&["a.zip"])).unwrap();
+        assert!(delete_archive(&s, &other, "a.zip").is_err());
+        assert_eq!(fs::read(t.join("a.zip")).unwrap(), b"keep");
+        assert_eq!(fs::read(s.join("a.zip")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn start_preflight_is_read_only_and_uses_applied_manifest() {
+        let (_tmp, s, t) = dirs();
+        fs::write(s.join("b.zip"), b"b").unwrap();
+        assert!(verify_applied(&s, &t).is_err());
+        apply(&s, &t, &names(&["b.zip"])).unwrap();
+        let before = fs::read(t.join(MANIFEST)).unwrap();
+        assert_eq!(verify_applied(&s, &t).unwrap(), names(&["b.zip"]));
+        assert_eq!(fs::read(t.join(MANIFEST)).unwrap(), before);
+        assert!(!t.join(LOCK).exists());
+        fs::create_dir(t.join(LOCK)).unwrap();
+        assert!(verify_applied(&s, &t).is_err());
+        fs::remove_dir(t.join(LOCK)).unwrap();
+        fs::remove_file(s.join("b.zip")).unwrap();
+        assert!(verify_applied(&s, &t).is_err());
+        assert!(t.join("b.zip").is_symlink());
+        assert_eq!(fs::read(t.join(MANIFEST)).unwrap(), before);
+    }
+
     #[test]
     fn deployment_preserves_foreign_entries_and_switches_owned_links() {
         let (_tmp, s, t) = dirs();
@@ -402,13 +442,13 @@ mod tests {
         let (_tmp, s, t) = dirs();
         fs::write(s.join("a..b.zip"), b"a").unwrap();
         fs::write(s.join("ab.zip"), b"b").unwrap();
-        delete_current(&s, &t, "a..b.zip").unwrap();
+        assert!(delete_current(&s, &t, "a..b.zip").is_err());
+        assert_eq!(fs::read(s.join("a..b.zip")).unwrap(), b"a");
         assert_eq!(fs::read(s.join("ab.zip")).unwrap(), b"b");
         symlink(s.join("ab.zip"), s.join("alias.zip")).unwrap();
-        let stamp = crate::platform::files::FileStamp::at(&s.join("ab.zip")).unwrap();
-        assert!(delete_archive(&s, &t, "alias.zip", &stamp).is_err());
+        assert!(delete_archive(&s, &t, "alias.zip").is_err());
         assert!(apply(&s, &t, &names(&["alias.zip"])).is_err());
-        assert!(delete_archive(&s, &t, "../ab.zip", &stamp).is_err());
+        assert!(delete_archive(&s, &t, "../ab.zip").is_err());
     }
     #[test]
     fn legacy_links_and_pending_transactions_fail_closed() {

@@ -11,7 +11,7 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 - **Mod Profiles**: Create, save, and switch mod presets (drift, rally, race, vanilla) in one click.
 - **Car & Map Previews**: Shows preview pictures for vehicles and maps directly in the list, loaded smoothly in the background.
 - **Conflict Detector**: Alerts you if active mods overwrite each other (e.g. duplicate versions of the same car or map) to prevent crashes.
-- **Mod Management**: Instant search, category filters (Cars, Maps, Wheels, Other), one-click delete, and opening mod files in your file manager.
+- **Mod Management**: Instant search, category filters (Cars, Maps, Wheels, Other), and opening mod files in your file manager.
 - **Live Server Console**: Start/stop your BeamMP server and enter console commands directly from the UI.
 - **Visual Config Editor**: Easily edit `ServerConfig.toml` (name, max players, port, auth key) and select maps with visual previews.
 
@@ -19,7 +19,9 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 1. **Storage**: Central folder with all your downloaded `.zip` mods.
 2. **Server Target**: Folder where the BeamMP server serves mods to players.
-3. Activating a profile instantly enables only your selected mods without manual file copying.
+3. Select or create a profile, then use **Apply mods** to deploy the draft. The save icon saves only the selected profile, separately from Apply.
+4. **Start applied** starts the last applied deployment from the target manifest, not the current draft. Apply an empty profile once if no mods are wanted. The target must be the selected server's `Resources/Client` directory.
+5. Archive deletion in BeamForge is disabled to protect earlier deployments. Profile archiving requires confirmation and retains a backup. See [recovery instructions](docs/RECOVERY.md).
 
 ## Installation & Running
 

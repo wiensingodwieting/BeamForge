@@ -13,7 +13,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 #[path = "deployment_linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{apply, delete_archive};
+pub(crate) use linux::{apply, delete_archive, verify_applied};
 
 #[cfg(any(not(target_os = "linux"), test))]
 mod disabled {
@@ -23,13 +23,12 @@ mod disabled {
         Err("Mod deployment is not enabled on this platform".into())
     }
 
-    pub(crate) fn delete_archive(
-        _: &Path,
-        _: &Path,
-        _: &str,
-        _: &crate::platform::files::FileStamp,
-    ) -> Result<(), String> {
+    pub(crate) fn delete_archive(_: &Path, _: &Path, _: &str) -> Result<(), String> {
         Err("Mod deletion is not enabled on this platform".into())
+    }
+
+    pub(crate) fn verify_applied(_: &Path, _: &Path) -> Result<HashSet<String>, String> {
+        Err("Mod deployment is not enabled on this platform".into())
     }
 
     #[cfg(test)]
@@ -43,8 +42,8 @@ mod disabled {
         std::fs::write(storage.join("mod.zip"), b"source").unwrap();
         std::fs::write(target.join("manual.zip"), b"foreign").unwrap();
         assert!(apply(&storage, &target, &HashSet::from(["mod.zip".into()])).is_err());
-        let stamp = crate::platform::files::FileStamp::at(&storage.join("mod.zip")).unwrap();
-        assert!(delete_archive(&storage, &target, "mod.zip", &stamp).is_err());
+        assert!(delete_archive(&storage, &target, "mod.zip").is_err());
+        assert!(verify_applied(&storage, &target).is_err());
         assert_eq!(std::fs::read(storage.join("mod.zip")).unwrap(), b"source");
         assert_eq!(
             std::fs::read(target.join("manual.zip")).unwrap(),
@@ -54,4 +53,4 @@ mod disabled {
     }
 }
 #[cfg(not(target_os = "linux"))]
-pub(crate) use disabled::{apply, delete_archive};
+pub(crate) use disabled::{apply, delete_archive, verify_applied};

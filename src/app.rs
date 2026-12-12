@@ -66,6 +66,27 @@ pub(crate) fn sanitize_profile_name(name: &str) -> String {
         .to_string()
 }
 
+fn editable_profile_path(name: &str, current: &str, load_failed: bool) -> Result<PathBuf, String> {
+    let safe_name = sanitize_profile_name(name);
+    if load_failed || safe_name.is_empty() || safe_name != name || name != current {
+        return Err("Select a valid profile before editing it".into());
+    }
+    let filename = format!("{safe_name}.json");
+    platform::files::validate_component(&filename)?;
+    Ok(Path::new(PROFILES_DIR).join(filename))
+}
+
+fn missing_archives(selected: &HashSet<String>, catalog: &[ModMeta]) -> Vec<String> {
+    let available: HashSet<&str> = catalog.iter().map(|m| m.filename.as_str()).collect();
+    let mut missing: Vec<String> = selected
+        .iter()
+        .filter(|n| !available.contains(n.as_str()))
+        .cloned()
+        .collect();
+    missing.sort();
+    missing
+}
+
 const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
     (
         "West Coast, USA",
@@ -156,6 +177,7 @@ pub(crate) struct AppState {
     pub(crate) all_mods: Vec<ModMeta>,
     pub(crate) active_mods: HashSet<String>,
     pub(crate) profile_load_failed: bool,
+    profile_snapshot: Option<Vec<u8>>,
     pub(crate) presets: Vec<PresetItem>,
     pub(crate) current_preset: String,
     pub(crate) search_query: String,
@@ -206,6 +228,7 @@ impl AppState {
             all_mods: Vec::new(),
             active_mods: HashSet::new(),
             profile_load_failed: false,
+            profile_snapshot: None,
             presets: Vec::new(),
             current_preset: String::new(),
             search_query: String::new(),
@@ -239,13 +262,6 @@ impl AppState {
         };
         state.scan_mods();
         state.scan_presets();
-
-        if let Some(first) = state.presets.first() {
-            let name = first.name.clone();
-            if let Err(e) = state.load_preset(&name) {
-                eprintln!("Profile load failed: {e}");
-            }
-        }
 
         state
     }
@@ -562,7 +578,7 @@ impl AppState {
     }
 
     pub(crate) fn load_preset(&mut self, name: &str) -> Result<(), String> {
-        let result = (|| -> Result<Vec<String>, String> {
+        let result = (|| -> Result<(Vec<String>, Vec<u8>), String> {
             let safe_name = sanitize_profile_name(name);
             if safe_name.is_empty() || safe_name != name {
                 return Err("Invalid profile name".into());
@@ -576,10 +592,11 @@ impl AppState {
             let filename = format!("{}.json", safe_name);
             platform::files::validate_component(&filename)?;
             let path = dir.join(filename);
-            profiles::load(&path)
+            profiles::snapshot(&path)
         })();
         match result {
-            Ok(mods) => {
+            Ok((mods, snapshot)) => {
+                self.profile_snapshot = Some(snapshot);
                 self.current_preset = name.to_string();
                 self.active_mods = mods.into_iter().collect();
                 self.profile_load_failed = false;
@@ -588,50 +605,60 @@ impl AppState {
             }
             Err(e) => {
                 self.profile_load_failed = true;
+                self.profile_snapshot = None;
                 Err(e)
             }
         }
     }
 
     pub(crate) fn save_preset_by_name(&mut self, name: &str) -> Result<(), String> {
-        let safe_name = sanitize_profile_name(name);
-        if self.profile_load_failed || safe_name.is_empty() || safe_name != name {
-            return Err("Select a valid profile first; invalid profile name or state".into());
-        }
-        let path = Path::new(PROFILES_DIR).join(format!("{}.json", safe_name));
+        let path = editable_profile_path(name, &self.current_preset, self.profile_load_failed)?;
         let mut mods_vec: Vec<&String> = self.active_mods.iter().collect();
         for name in &mods_vec {
             filesystem::deployment::validate_name(name)?;
         }
         mods_vec.sort();
         let json = serde_json::to_string_pretty(&mods_vec).map_err(|e| e.to_string())?;
-        profiles::save(&path, json.as_bytes(), false)?;
+        let expected = self
+            .profile_snapshot
+            .as_deref()
+            .ok_or("Select the profile before saving")?;
+        profiles::save(&path, json.as_bytes(), Some(expected))?;
+        self.profile_snapshot = Some(json.into_bytes());
         self.scan_presets();
         Ok(())
     }
 
-    pub(crate) fn delete_preset_by_name(&mut self, name: &str) -> Result<(), String> {
-        let safe_name = sanitize_profile_name(name);
-        if safe_name.is_empty() || safe_name != name {
-            return Err("Invalid profile name".into());
-        }
-        let dir = Path::new(PROFILES_DIR);
-        if !platform::files::is_plain_dir(&fs::symlink_metadata(dir).map_err(|e| e.to_string())?) {
-            return Err("Profile directory must not be a symlink".into());
-        }
-        let filename = format!("{}.json", safe_name);
-        platform::files::validate_component(&filename)?;
-        let path = dir.join(filename);
-        if !platform::files::is_plain_file(&fs::symlink_metadata(&path).map_err(|e| e.to_string())?)
-        {
-            return Err("Profile is not a regular file".into());
-        }
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-        if self.current_preset == safe_name {
-            self.current_preset.clear();
-        }
+    pub(crate) fn delete_preset_by_name(&mut self, name: &str) -> Result<PathBuf, String> {
+        let path = editable_profile_path(name, &self.current_preset, self.profile_load_failed)?;
+        let expected = self
+            .profile_snapshot
+            .as_deref()
+            .ok_or("Select the profile before archiving")?;
+        let backup = profiles::archive(&path, expected)?;
+        self.current_preset.clear();
+        self.profile_snapshot = None;
+        self.active_mods.clear();
+        self.recalculate_conflicts();
         self.scan_presets();
-        Ok(())
+        Ok(backup)
+    }
+
+    pub(crate) fn missing_mods(&self) -> Vec<String> {
+        missing_archives(&self.active_mods, &self.all_mods)
+    }
+
+    pub(crate) fn remove_missing_mods(&mut self) -> Result<usize, String> {
+        self.ensure_catalog_ready()?;
+        if self.profile_load_failed {
+            return Err("Select a valid profile first".into());
+        }
+        let missing = self.missing_mods();
+        for name in &missing {
+            self.active_mods.remove(name);
+        }
+        self.recalculate_conflicts();
+        Ok(missing.len())
     }
 
     pub(crate) fn is_server_running(&self) -> bool {
@@ -660,10 +687,20 @@ impl AppState {
         if !self.conflicts_ready {
             return Err("Wait for successful conflict analysis".into());
         }
-        if self.profile_load_failed {
-            return Err("Select a valid profile before applying mods".into());
+        if self.profile_load_failed || self.current_preset.is_empty() {
+            return Err("Select or create a valid profile before applying mods".into());
         }
-        for name in &self.active_mods {
+        self.verify_archives(&self.active_mods)?;
+        filesystem::deployment::apply(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+            &self.active_mods,
+        )
+    }
+
+    pub(crate) fn verify_archives(&self, names: &HashSet<String>) -> Result<(), String> {
+        self.ensure_catalog_ready()?;
+        for name in names {
             filesystem::deployment::validate_name(name)?;
             let item = self
                 .all_mods
@@ -675,11 +712,7 @@ impl AppState {
             mods::archive::open(&path)?;
             item.verify_scanned_file(&path)?;
         }
-        filesystem::deployment::apply(
-            Path::new(&self.config.storage_path),
-            Path::new(&self.config.target_path),
-            &self.active_mods,
-        )
+        Ok(())
     }
 
     pub(crate) fn sync_ui(&mut self, ui: &AppWindow) {
@@ -725,6 +758,11 @@ impl AppState {
 
         ui.set_total_count(total as i32);
         ui.set_active_count(active as i32);
+        ui.set_missing_count(if self.catalog_ready {
+            self.missing_mods().len() as i32
+        } else {
+            0
+        });
         ui.set_inactive_count(inactive as i32);
         ui.set_total_size_str(format_size(total_active_bytes).into());
 
@@ -836,36 +874,48 @@ impl AppState {
     }
 
     pub(crate) fn delete_mod_from_storage(&mut self, filename: &str) -> Result<(), String> {
-        self.ensure_catalog_ready()?;
-        let safe_filename = filename.to_string();
-        let item = self
-            .all_mods
-            .iter()
-            .find(|m| m.filename == safe_filename)
-            .ok_or("Mod is not present in the scanned storage")?;
-        item.verify_scanned_file(&Path::new(&self.config.storage_path).join(filename))?;
+        // Keep the backend refusal authoritative even if an old UI invokes it.
         filesystem::deployment::delete_archive(
             Path::new(&self.config.storage_path),
             Path::new(&self.config.target_path),
             filename,
-            item.stamp
-                .as_ref()
-                .ok_or("Archive identity unavailable; refresh the library")?,
-        )?;
-
-        // Update in-memory state
-        self.all_mods.retain(|m| m.filename != safe_filename);
-        self.active_mods.remove(&safe_filename);
-        self.image_cache.remove(&safe_filename);
-        self.scan_mods();
-
-        Ok(())
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_selected_valid_profile_can_be_edited() {
+        assert_eq!(
+            editable_profile_path("A", "A", false).unwrap(),
+            Path::new(PROFILES_DIR).join("A.json")
+        );
+        assert!(editable_profile_path("B", "A", false).is_err());
+        assert!(editable_profile_path("A", "A", true).is_err());
+        assert!(editable_profile_path("", "", false).is_err());
+        assert!(editable_profile_path("../A", "../A", false).is_err());
+    }
+
+    #[test]
+    fn missing_archives_are_identified_by_exact_filename() {
+        let selected = HashSet::from([
+            "present.zip".into(),
+            "missing.zip".into(),
+            "other.zip".into(),
+        ]);
+        let catalog = vec![ModMeta {
+            filename: "present.zip".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            missing_archives(&selected, &catalog),
+            vec!["missing.zip".to_owned(), "other.zip".to_owned()]
+        );
+        assert_eq!(selected.len(), 3);
+    }
+
     #[test]
     fn page_bounds_never_skip_or_duplicate_items() {
         assert_eq!(page_bounds(0, 99, 64), (0, 1, 0..0));

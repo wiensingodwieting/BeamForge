@@ -243,6 +243,9 @@ pub(crate) fn save_server_config_toml(
         temp.persist_noclobber(&edit.path)
             .map_err(|_| "Cannot create server config; file may already exist")?;
     }
+    files::sync_directory(parent).map_err(|e| {
+        format!("Server config published, but directory sync failed; reopen and inspect it: {e}")
+    })?;
     Ok(())
 }
 

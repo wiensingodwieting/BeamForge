@@ -9,6 +9,8 @@ mods_cache.json
 
 # Local profiles (each user creates their own)
 profiles/*.json
+profiles/.beamforge-profile-backup-*/
+profiles/.*.pending/
 !profiles/.gitkeep
 
 # Temporary profile updater
@@ -18,3 +20,4 @@ update-profile.sh
 # Local audit materials (not for publication)
 /patches/
 /TEST-REPORT-*.md
+/FINAL-AUDIT-*.md
