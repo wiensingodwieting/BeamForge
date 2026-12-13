@@ -1,7 +1,7 @@
 # Managed server lifecycle (Linux)
 
 - Start launches the selected trusted executable (or shell wrapper) in its own
-  session, with a new process group. A wrapper should use `exec` to run the
+  session, with a new process group. A trusted wrapper must forward `"$@"` unchanged with `exec` to run the
   actual server and must preserve its working directory and standard I/O.
   Scripts that daemonize, create new sessions/groups, or pass pipes to external
   services are not supported.
@@ -39,6 +39,26 @@
   external servers or concurrent starts can be missed. There is no lifetime
   Target lock shared with independently launched BeamMP instances. Stop
   external servers yourself before using the same Target; use private folders.
+
+## Session settings
+
+Save ServerConfig.toml first. Start reads General.ResourceFolder relative to
+the working directory unless absolute. It checks ownership and write permissions
+on the working directory, resource root, Client, config and existing mods.json.
+Use private user-owned directories without group or other write access.
+BeamMP receives a disposable 0600 copy via --config inside a private temporary
+directory. Runtime changes to this copy expire with the session. After a crash,
+protect leftover temporary directories like the original config. The launcher
+removes inherited BEAMMP_* overrides. Configure managed servers through TOML.
+Scripts that discard arguments, set overrides or select a different config can
+invalidate these guarantees and must be updated before use.
+
+Stop detaches from a Lua console entered via the command writer, sends exit,
+and retries once after two seconds in the absence of a shutdown message.
+It closes stdin to release the server's console reader. Only process exit and
+worker completion release the busy state. Output containing the configured
+AuthKey is suppressed before queuing. Keep secrets out of console commands
+and protect BeamMP's own logs separately.
 
 ## Validation before release
 

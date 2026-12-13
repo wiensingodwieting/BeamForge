@@ -24,6 +24,7 @@ const WORKER_POLL: Duration = Duration::from_millis(50);
 #[derive(Default)]
 pub(crate) struct Supervisor {
     child: Option<Child>,
+    session: Option<tempfile::TempDir>,
     commands: Option<SyncSender<String>>,
     logs: Option<Receiver<String>>,
     dropped: Arc<AtomicUsize>,
@@ -52,7 +53,21 @@ impl Supervisor {
         Ok(())
     }
 
-    pub(crate) fn start(&mut self, mut cmd: Command) -> Result<(), String> {
+    pub(crate) fn launch(&mut self, launch: crate::launch::Launch) -> Result<(), String> {
+        self.can_start()?;
+        let result = self.start_private(launch.command, launch.secret.into());
+        if self.is_active() {
+            self.session = Some(launch.session);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn start(&mut self, cmd: Command) -> Result<(), String> {
+        self.start_private(cmd, "".into())
+    }
+
+    fn start_private(&mut self, mut cmd: Command, secret: Arc<str>) -> Result<(), String> {
         self.can_start()?;
         #[cfg(target_os = "linux")]
         linux::private_session(&mut cmd);
@@ -79,14 +94,25 @@ impl Supervisor {
             self.descendants_reported = false;
         }
         self.poll_failed = false;
+        let exiting = Arc::new(AtomicBool::new(false));
         let setup = (|| -> io::Result<()> {
             if let Some(out) = stdout {
-                self.workers
-                    .push(spawn_reader(out, log_tx.clone(), self.dropped.clone())?);
+                self.workers.push(spawn_reader(
+                    out,
+                    log_tx.clone(),
+                    self.dropped.clone(),
+                    secret.clone(),
+                    exiting.clone(),
+                )?);
             }
             if let Some(err) = stderr {
-                self.workers
-                    .push(spawn_reader(err, log_tx.clone(), self.dropped.clone())?);
+                self.workers.push(spawn_reader(
+                    err,
+                    log_tx.clone(),
+                    self.dropped.clone(),
+                    secret.clone(),
+                    exiting.clone(),
+                )?);
             }
             if let Some(mut input) = stdin {
                 let dropped = self.dropped.clone();
@@ -95,9 +121,15 @@ impl Supervisor {
                     thread::Builder::new()
                         .name("beamforge-stdin".into())
                         .spawn(move || {
-                            command_writer(&mut input, command_rx, &stop_requested, |line| {
-                                emit(&log_tx, &dropped, line);
-                            });
+                            command_writer(
+                                &mut input,
+                                command_rx,
+                                &stop_requested,
+                                &exiting,
+                                |line| {
+                                    emit(&log_tx, &dropped, line);
+                                },
+                            );
                         })?,
                 );
                 self.commands = Some(command_tx);
@@ -214,6 +246,9 @@ impl Supervisor {
                 }
             }
         }
+        if !self.is_busy() {
+            self.session = None;
+        }
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             lines.push(format!(
@@ -250,8 +285,10 @@ fn command_writer(
     input: &mut impl Write,
     commands: Receiver<String>,
     stop: &AtomicBool,
+    exiting: &AtomicBool,
     mut report: impl FnMut(String),
 ) {
+    let mut lua = false;
     loop {
         let requested = stop.load(Ordering::Acquire);
         let next = if requested {
@@ -266,8 +303,17 @@ fn command_writer(
         };
         let stopping = requested || stop.load(Ordering::Acquire);
         let command = if stopping {
-            "exit"
+            if lua {
+                ":exit\nexit"
+            } else {
+                "exit"
+            }
         } else if let Some(ref command) = next {
+            match command.split_whitespace().next() {
+                Some("lua") => lua = true,
+                Some(":exit") => lua = false,
+                _ => (),
+            }
             command
         } else {
             continue;
@@ -277,7 +323,24 @@ fn command_writer(
             break;
         }
         if stopping {
-            report("--- Graceful exit command sent; waiting for process termination ---".into());
+            report("--- Graceful exit sent; waiting for process termination ---".into());
+            // BeamMP may reject an early exit while Lua initializes. Retry once,
+            // then close stdin so the console reader can complete shutdown.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !exiting.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    if writeln!(input, "exit").and_then(|_| input.flush()).is_ok() {
+                        report("--- Retried graceful exit ---".into());
+                    }
+                    break;
+                }
+                if matches!(
+                    commands.recv_timeout(WORKER_POLL),
+                    Err(RecvTimeoutError::Disconnected)
+                ) {
+                    break;
+                }
+            }
             break;
         }
     }
@@ -293,11 +356,21 @@ fn spawn_reader(
     reader: impl Read + Send + 'static,
     tx: SyncSender<String>,
     dropped: Arc<AtomicUsize>,
+    secret: Arc<str>,
+    exiting: Arc<AtomicBool>,
 ) -> io::Result<JoinHandle<()>> {
     thread::Builder::new()
         .name("beamforge-log".into())
         .spawn(move || {
-            read_lines(reader, |line| emit(&tx, &dropped, line));
+            read_lines(reader, |mut line| {
+                if line.contains("gracefully shutting down") {
+                    exiting.store(true, Ordering::Release);
+                }
+                if !secret.is_empty() && line.contains(secret.as_ref()) {
+                    line = "[redacted server output]".into();
+                }
+                emit(&tx, &dropped, line);
+            });
         })
 }
 
@@ -446,8 +519,43 @@ mod tests {
             tx.try_send("status".into()).unwrap();
         }
         let mut output = Vec::new();
-        command_writer(&mut output, rx, &AtomicBool::new(true), |_| {});
+        command_writer(
+            &mut output,
+            rx,
+            &AtomicBool::new(true),
+            &AtomicBool::new(true),
+            |_| {},
+        );
         assert_eq!(output.as_slice(), b"exit\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lua_stop_detaches_retries_and_redacts_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"read a; echo fixture-secret; read b; read c; read d; echo "$a/$b/$c/$d""#,
+        ]);
+        let mut server = Supervisor::default();
+        server.start_private(cmd, "fixture-secret".into()).unwrap();
+        server.send_command("lua".into()).unwrap();
+        let mut lines = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            lines.extend(server.poll());
+            if !lines.is_empty() && server.is_active() {
+                server.request_stop().unwrap();
+            }
+            if !server.is_busy() {
+                break;
+            }
+            thread::sleep(WORKER_POLL);
+        }
+        force_cleanup(&mut server);
+        lines.extend(server.poll());
+        assert!(lines.iter().any(|line| line == "lua/:exit/exit/exit"));
+        assert!(!lines.join("").contains("fixture-secret"));
     }
 
     #[test]

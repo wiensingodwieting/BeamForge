@@ -195,6 +195,19 @@ pub(crate) fn verify_applied(storage: &Path, target: &Path) -> Result<HashSet<St
         }
     }
     refuse_legacy_links(&target, &storage, &links)?;
+    // BeamMP enumerates Client independently, including regular files and
+    // links outside Storage. Preserve foreign entries but refuse to serve them.
+    use std::os::unix::ffi::OsStrExt;
+    for entry in fs::read_dir(&target).map_err(err)? {
+        let name = entry.map_err(err)?.file_name();
+        if name.as_bytes().ends_with(b".zip")
+            && !name.to_str().is_some_and(|n| links.contains_key(n))
+        {
+            return Err(format!(
+                "Unmanaged ZIP in Client: {name:?}. Move it out before starting"
+            ));
+        }
+    }
     Ok(links.into_keys().collect())
 }
 
@@ -402,7 +415,12 @@ mod tests {
         apply(&s, &t, &names(&["b.zip"])).unwrap();
         assert!(entry(&t.join("a.zip")).unwrap().is_none());
         assert!(matches_link(&t.join("b.zip"), &s.join("b.zip")).unwrap());
+        assert!(verify_applied(&s, &t).is_err());
         assert_eq!(fs::read(t.join("manual.zip")).unwrap(), b"keep");
+        fs::remove_file(t.join("manual.zip")).unwrap();
+        assert!(verify_applied(&s, &t).is_ok());
+        symlink("unrelated", t.join("external.zip")).unwrap();
+        assert!(verify_applied(&s, &t).is_err());
         assert!(t.join("foreign").is_symlink());
     }
     #[test]
@@ -486,6 +504,7 @@ mod tests {
         assert!(lock.join("keep").is_file());
         assert!(apply(&s, &t, &names(&["a.zip"])).is_err());
         assert!(delete_current(&s, &t, "a.zip").is_err());
+        assert!(verify_applied(&s, &t).is_err());
         assert_eq!(fs::read(t.join("manual.zip")).unwrap(), b"keep");
     }
     #[test]

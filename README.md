@@ -20,7 +20,7 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 1. **Storage**: Central folder with all your downloaded `.zip` mods.
 2. **Server Target**: Folder where the BeamMP server serves mods to players.
 3. Select or create a profile, then use **Apply mods** to deploy the draft. The save icon saves only the selected profile, separately from Apply.
-4. **Start applied** starts the last applied deployment from the target manifest, not the current draft. Apply an empty profile once if no mods are wanted. The target must be the selected server's `Resources/Client` directory.
+4. **Start applied** starts the last applied deployment from the target manifest, not the current draft. Apply an empty profile once if no mods are wanted. Set Target to `Client` under the configured `General.ResourceFolder` (default `Resources`). Move unmanaged ZIPs out of Target before starting.
 5. Archive deletion in BeamForge is disabled to protect earlier deployments. Profile archiving requires confirmation and retains a backup. See [recovery instructions](docs/RECOVERY.md).
 
 ## Archive inspection
@@ -90,7 +90,7 @@ On first run, BeamForge prompts you to set up your directory paths:
 
 1. **Storage**: Directory containing your `.zip` mods.
 2. **Server Target**: Path to `Resources/Client`.
-3. **Server Script / Binary**: Path to `start-server.sh` or `BeamMP-Server`.
+3. **Server Script / Binary**: Prefer the BeamMP executable. A trusted script must forward all arguments using `exec /path/to/BeamMP-Server "$@"` and preserve the working directory. Save ServerConfig.toml before starting. See [session settings](docs/SERVER-LIFECYCLE.md).
 
 Paths are saved in `config.json` and profiles in `profiles/`, relative to the
 installation directory. Back up both before upgrading; extract to a new

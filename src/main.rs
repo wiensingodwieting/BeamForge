@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod filesystem;
 mod gui;
+mod launch;
 mod mods;
 mod platform;
 mod profiles;

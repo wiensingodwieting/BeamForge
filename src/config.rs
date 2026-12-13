@@ -51,6 +51,22 @@ pub(crate) struct ServerConfigEdit {
 }
 
 impl ServerConfigEdit {
+    pub(crate) fn launch_settings(&self) -> Result<(&[u8], String), String> {
+        let bytes = self
+            .original
+            .as_deref()
+            .ok_or("Save ServerConfig.toml in the editor before starting")?;
+        let doc = parse_document(Some(bytes))?;
+        let folder = match doc.get("General").and_then(Item::as_table) {
+            Some(table) => string_field(table, "ResourceFolder", "Resources".into())?,
+            None => "Resources".into(),
+        };
+        if folder.is_empty() || folder.contains('\0') {
+            return Err("Invalid ResourceFolder".into());
+        }
+        Ok((bytes, folder))
+    }
+
     pub(crate) fn is_for(&self, path: &Path) -> bool {
         self.path.as_path() == path
     }

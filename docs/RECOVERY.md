@@ -105,7 +105,7 @@ immutable content. Windows is not changed into a supported deployment backend.
   it refuses missing/changed archives, invalid links, legacy storage links and
   pending deployment markers. Existing foreign target files are still not
   managed by BeamForge. Start requires the configured target to resolve to
-  the server working directory's `Resources/Client`. Wrappers that change this
+  the configured ResourceFolder's `Client` directory and refuses unmanaged ZIPs. Wrappers that change the server
   working directory are outside the supported configuration.
 - Missing/rejected archives can be removed explicitly from the draft with
   Remove missing. Save and Apply separately. No files are deleted by this action.

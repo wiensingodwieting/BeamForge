@@ -505,7 +505,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 show_toast(&ui_weak, e, true);
                 return;
             }
-            let cmd = match platform::server_command(Path::new(&st.config.server_bin_path)) {
+            let launch = match crate::launch::prepare(Path::new(&st.config.server_bin_path),Path::new(&st.config.target_path)) {
                 Ok(cmd) => cmd,
                 Err(e) => {
                     show_toast(&ui_weak, e, true);
@@ -513,16 +513,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 }
             };
             let result = (|| -> Result<usize, String> {
-                let workdir = cmd.get_current_dir().ok_or("Missing server working directory")?;
-                let expected = workdir.join("Resources/Client").canonicalize().map_err(|e| e.to_string())?;
-                let target = Path::new(&st.config.target_path).canonicalize().map_err(|e| e.to_string())?;
-                if expected != target {
-                    return Err("Target must match the selected server's Resources/Client directory".into());
-                }
+                let target = Path::new(&st.config.target_path);
                 let storage = Path::new(&st.config.storage_path);
-                let applied = filesystem::deployment::verify_applied(storage, &target)?;
+                let applied = filesystem::deployment::verify_applied(storage, target)?;
                 st.verify_archives(&applied)?;
-                if filesystem::deployment::verify_applied(storage, &target)? != applied {
+                if filesystem::deployment::verify_applied(storage, target)? != applied {
                     return Err("Applied deployment changed during preflight".into());
                 }
                 Ok(applied.len())
@@ -534,7 +529,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
-            match st.server.start(cmd) {
+            match st.server.launch(launch) {
                 Ok(()) => {
                     st.push_server_log(
                         format!("--- Managed process launched with {count} applied links; readiness not checked ---"),
@@ -652,6 +647,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             } else {
                 st.server_config_edit = None;
                 if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_cfg_auth_key("".into());
                     ui.set_show_server_config(false);
                 }
             }
@@ -712,6 +708,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             match result {
                 Ok(_) => {
                     if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_cfg_auth_key("".into());
                         ui.set_show_server_config(false);
                     }
                     st.show_server_config = false;
