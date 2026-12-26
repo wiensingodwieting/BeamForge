@@ -1,4 +1,4 @@
-# Managed server lifecycle (Linux)
+# Managed server lifecycle
 
 - Start launches the selected trusted executable (or shell wrapper) in its own
   session, with a new process group. A trusted wrapper must forward `"$@"` unchanged with `exec` to run the
@@ -15,8 +15,9 @@
   a separately labelled **Force stop** action is enabled. No timeout by itself
   sends SIGKILL. Force stop may lose unsaved server/plugin state. It signals
   only the original owned process group (not by executable name). It never
-  signals a group after reaping its leader. On other platforms the fallback
-  is direct-child kill only; Windows deployment remains unsupported.
+  signals a Linux group after reaping its leader. Windows uses an unnamed Job
+  Object assigned before the managed process resumes, and Force stop signals
+  only that job. It does not stop unrelated BeamMP processes.
 - Linux observes child exit with waitid/WNOWAIT before reaping it, retains
   ownership if live session members are visible in /proc, and checks that
   /proc/self is in the expected PID namespace. If inspection fails it retains
@@ -40,6 +41,15 @@
   Target lock shared with independently launched BeamMP instances. Stop
   external servers yourself before using the same Target; use private folders.
 
+On Windows, BeamForge requires the native .exe and checks for BeamMP process
+names and the configured executable basename using a process snapshot before
+mutations or launch. It refuses to proceed on detection errors; this still
+cannot rule out a concurrently launched external or renamed server. Managed
+process creation uses a suspended child and a private Job Object, with no
+automatic kill-on-close. An explicit Force stop acts on owned processes only.
+Keep the executable and its directory trusted, including any DLLs/plugins.
+Shared or reparse directories and unsafe ACLs are refused.
+
 ## Session settings
 
 Save ServerConfig.toml first. Start reads General.ResourceFolder relative to
@@ -51,8 +61,8 @@ or root, not group/other-writable or set-ID. Its physical parent directories
 must also be trusted; root-owned sticky directories (such as /tmp) are allowed
 when the child path is privately owned. These checks are not a sandbox against
 a deliberately hostile wrapper or another process running as your own user.
-BeamMP receives a disposable 0600 copy via --config inside a private temporary
-directory. Runtime changes to this copy expire with the session. After a crash,
+BeamMP receives a disposable private copy via --config inside a private temporary
+directory (0600 on Linux; restricted ACL on Windows). Runtime changes to this copy expire with the session. After a crash,
 protect leftover temporary directories like the original config. The launcher
 removes inherited BEAMMP_* overrides. Configure managed servers through TOML.
 Scripts that discard arguments, set overrides or select a different config can
@@ -74,8 +84,7 @@ credentials into logs). Verify that the `exit` command reaches the server,
 its shutdown handlers complete, its state is saved, and no unrelated process
 is stopped. Verify Start/Apply remain blocked until shutdown finishes. Test
 an ignored exit command and explicitly request Force stop only on the test
-server. Verify the GUI transitions, normal window close, and restart. A real
-server run and native Windows validation are not included in the patch checks.
+server. Verify the GUI transitions, normal window close, and restart. A real server run is required before treating the candidate as release-ready; a native CI build alone is insufficient.
 
 References: [BeamMP server manual](https://docs.beammp.dev/en/server-owners/manual.html),
 [waitid(2)](https://man7.org/linux/man-pages/man2/waitid.2.html),

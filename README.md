@@ -27,7 +27,7 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 Catalog scans and Apply/Start inspect ZIP structure under explicit metadata limits; they do not fully decode or authenticate every resource. See [archive checks and compatibility limits](docs/ARCHIVE-CHECKS.md) for the separate read-only payload verification command, resource limits and known limitations.
 
-## Server shutdown (Linux)
+## Server shutdown
 
 **Stop server** requests BeamMP's console `exit` command; normal commands are
 then refused. After 10 seconds, **Force stop** becomes available if the managed
@@ -51,7 +51,7 @@ Stop if the checksum fails. A checksum detects corruption, not replacement of
 both files by an attacker. Keep this directory writable by your own account;
 never launch BeamForge as root. Native graphics and display libraries are
 required. The CI binary is built on Ubuntu 24.04; older glibc distributions,
-NixOS portable compatibility and Windows are not claimed as supported.
+NixOS portable compatibility is not assumed. Windows has a separate candidate workflow below.
 
 ### Building from source
 
@@ -63,6 +63,25 @@ git clone https://github.com/wiensingodwieting/beamforge.git
 cd beamforge
 cargo build --locked --release
 ./run.sh
+```
+
+### Windows x86_64 (candidate)
+
+The Windows workflow builds a native MSVC executable and runs automated tests.
+A successful build alone is not a release or a real BeamMP compatibility test.
+Use a Windows candidate only after the checks in [platform support](docs/PLATFORMS.md).
+
+Choose a private local server directory and its native `BeamMP-Server.exe`;
+batch files and scripts are not supported on Windows. No administrator
+privileges or symlink permission is needed. Windows Apply creates independently
+managed copies of ZIPs rather than symlinks, so allow enough free disk space.
+Source mods and unmanaged files are never deleted by Apply.
+
+Build on Windows with the MSVC C++ build tools and Rust 1.95.0:
+
+```powershell
+cargo build --locked --release
+.\target\release\beamforge.exe
 ```
 
 ### NixOS
@@ -90,11 +109,13 @@ On first run, BeamForge prompts you to set up your directory paths:
 
 1. **Storage**: Directory containing your `.zip` mods.
 2. **Server Target**: Path to `Resources/Client`.
-3. **Server Script / Binary**: Prefer the BeamMP executable. A trusted script must forward all arguments using `exec /path/to/BeamMP-Server "$@"` and preserve the working directory. Save ServerConfig.toml before starting. See [session settings](docs/SERVER-LIFECYCLE.md).
+3. **Server executable**: Select BeamMP itself. Linux also accepts a trusted script must forward all arguments using `exec /path/to/BeamMP-Server "$@"` and preserve the working directory. Save ServerConfig.toml before starting. See [session settings](docs/SERVER-LIFECYCLE.md).
 
-Paths are saved in `config.json` and profiles in `profiles/`, relative to the
-installation directory. Back up both before upgrading; extract to a new
-directory rather than overwriting the old installation. See
+On Linux, paths are saved in `config.json` and profiles in `profiles/` in
+the existing working directory. On Windows, both live under
+`%LOCALAPPDATA%\BeamForge`. Back up both before upgrading; moving the
+application executable does not migrate the configuration. Older experimental
+Windows configurations can be migrated manually, without overwriting existing files. See
 [recovery and legacy migration](docs/RECOVERY.md).
 
 ## License

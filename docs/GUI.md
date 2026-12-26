@@ -5,7 +5,10 @@ are presentation modes, not separate libraries. Opening the inspector does not
 change the profile; the checkbox or inspector selection button does. The
 inspector is refreshed by exact archive name and closes if that archive leaves
 the page or the catalog becomes unavailable. Selection indicates the intended
-profile, not proof that the mods have been deployed to the server.
+profile, not proof that the mods have been deployed to the server. Apply runs
+on a background worker using the draft captured at the time of the click.
+Later draft edits are not part of that deployment. Start, path changes and
+window close stay blocked until Apply finishes.
 
 - `ui/appwindow.slint`: window, toolbar, existing sidebar and modal dialogs.
 - `ui/models.slint`: shared `ModItem` schema, re-exported for Rust.
@@ -64,4 +67,4 @@ do not rebuild the map selector.
 Remaining work: native GUI interaction tests, visual/HiDPI review on both
 platforms, keyboard accessibility review, native Windows cache, complete
 on-demand conflict browser, stock vehicle/map discovery if desired, decomposition
-of the remaining modal dialogs. Windows deployment remains disabled.
+of the remaining modal dialogs. Windows native GUI and real server validation remain required.

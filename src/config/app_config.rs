@@ -13,12 +13,16 @@ pub(crate) struct AppConfigFile {
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(path.parent().ok_or("Missing settings directory")?)?;
     match fs::symlink_metadata(path) {
         Ok(m) if files::is_plain_file(&m) => (),
         Ok(_) => return Err("Application settings are not a regular file".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Cannot inspect application settings: {e}")),
     }
+    #[cfg(target_os = "windows")]
+    files::check_trusted_file(path)?;
     let file = files::open_plain_file(path)
         .map_err(|e| format!("Cannot open application settings: {e}"))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -87,6 +91,8 @@ impl AppConfigFile {
         if !files::is_plain_dir(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?) {
             return Err("Settings directory is not a regular directory".into());
         }
+        #[cfg(target_os = "windows")]
+        files::check_trusted_directory_tree(parent)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix(".beamforge-app-config-");
         #[cfg(unix)]
@@ -94,7 +100,12 @@ impl AppConfigFile {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o600));
         }
+        #[cfg(not(target_os = "windows"))]
         let mut temp = builder.tempfile_in(parent).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        let mut temp = builder
+            .make_in(parent, files::create_private_file)
+            .map_err(|e| e.to_string())?;
         temp.write_all(&bytes)
             .and_then(|_| temp.as_file().sync_all())
             .map_err(|e| e.to_string())?;

@@ -1,38 +1,52 @@
 # Platform support
 
-The target is a single Rust + Slint codebase for Linux and Windows. The current
-stable development target remains Linux; Windows is experimental and must not
-be advertised as supported until native tests and manual GUI checks pass.
+BeamForge shares the Rust and Slint application across Linux and Windows.
+Linux retains managed symlink deployment. The Windows candidate implements
+managed copies and native server process supervision, but requires native
+verification and a real BeamMP test before being considered release-ready.
 
-- `platform/mod.rs`: process and desktop integration dispatch.
-- `platform/files.rs`: filename validation, regular file/directory checks,
-  staging and temporary directory creation. On Unix new staging entries use
-  restrictive mode bits; on Windows they inherit ACLs from the parent.
-- `filesystem/deployment.rs`: public deployment boundary. Linux uses its
-  existing managed-symlink transaction implementation. Other systems reject
-  deployment and archive deletion without modifying the filesystem.
-- `platform/windows.rs`: external server detection remains fail-closed.
-  No Windows server Start, Apply or mod deletion is enabled by this stage.
+| Operation | Linux | Windows candidate |
+| --- | --- | --- |
+| ZIP catalog, duplicates, overlaps and profiles | Supported | Supported |
+| Deployment | Managed symlinks | Managed copies on fixed local drives |
+| Server process | Private process group/session | Native .exe in an owned Job Object |
+| Data directory | Existing application working directory | `%LOCALAPPDATA%\BeamForge` |
+| Persistent display-only preview cache | Optional | Session previews only |
 
-The Windows workflow checks, tests, lints and builds on native Windows using
-Rust 1.95.0 MSVC. It does not publish a release or launch BeamMP. Run it only
-when the branch is approved for publication; it triggers on pushes to
-`rewrite/v0.4.0` or `main` and PRs to `main`. A manual dispatch becomes available
-when the workflow is on the default branch. No CI result is claimed until a
-real runner reports it. The test fixture executable is not a shipped binary.
+Windows uses private user-owned directories, rejects reparse paths, file/device
+aliases, unsafe write permissions and hardlinks in managed files. It cannot
+claim files from another deployment. Use an ordinary account, not an elevated
+process. A failed security check is not a reason to disable ACL checks or run
+as administrator; move the test server to a private local directory instead.
 
-## Remaining work
+Windows Apply copies only new or changed selected archives. It requires space
+for the existing deployment plus staging copies during the transaction.
+Unchanged owned copies are reused when their identities still match. The
+library remains untouched; archive deletion is disabled. Apply snapshots the
+draft and runs on a background worker. See [recovery](RECOVERY.md) if it stops
+with a pending transaction, and [lifecycle](SERVER-LIFECYCLE.md) for process
+and configuration limitations.
 
-- Windows managed-copy deployment with explicit ownership, no-clobber creation,
-  file identity, case/alias collisions, free space, rollback and recovery.
-- Windows external process detection, graceful stop, Job Object ownership;
-  Linux process-group handling, readiness and inherited-pipe handling.
-- XDG/AppData migration, safe ACL policy, handling reparse points in ancestor
-  paths and descriptor/handle-based operations to prevent path substitution.
-- Archive/preview resource limits, cache invalidation and memory bounds.
-- Native Windows GUI and BeamMP testing, packaging and release approval.
+The Windows workflow builds, tests and lints on a native Windows MSVC runner,
+then builds and packages a release candidate if all checks pass. It does not
+publish a release, connect to the user's server or certify a real BeamMP run.
+Linux checks also run on the Windows-support branch. A cross-target Rust
+check is not native testing.
 
-A path/type check is not a defense against all concurrent filesystem mutations.
-Use isolated test directories and never run the application with administrator
-or root privileges merely to enable deployment. A Windows build passing is
-not equivalent to Windows functionality being complete.
+## Before promoting a Windows release
+
+- Run the native tests for ACLs, junctions, hardlinks, case collisions, copy
+  and rollback, external-process detection, owned process trees and config.
+- In a fresh directory, start the candidate GUI, choose fresh paths, scan
+  several real ZIPs, apply a profile, restart and verify the settings and
+  applied deployment. Check Unicode paths, Grid/List, keyboard and HiDPI.
+- Test an actual BeamMP server and clean test config, including Stop, Force
+  stop of only the test server, restart, and preservation of unrelated files.
+- Test interrupted deployment on disposable data; review recovery before
+  removing any pending marker.
+- Confirm Linux checks and NixOS usage remain functional.
+
+Persistent Windows preview caching, automatic recovery of interrupted
+transactions, and full protection against hostile concurrent same-user
+writers remain open. Do not assume support for network/removable drives or
+unsafe shared directories.

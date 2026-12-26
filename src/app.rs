@@ -18,6 +18,16 @@ use std::{
     sync::Arc,
 };
 
+fn verify_archive_items(storage: &Path, items: &[ModMeta]) -> Result<(), String> {
+    for item in items {
+        let path = storage.join(&item.filename);
+        item.verify_scanned_file(&path)?;
+        mods::archive::open(&path)?;
+        item.verify_scanned_file(&path)?;
+    }
+    Ok(())
+}
+
 const PAGE_SIZE: usize = 64;
 
 fn page_bounds(
@@ -63,7 +73,7 @@ pub(crate) fn matches_filter(
 }
 
 const CONFIG_FILE: &str = "config.json";
-pub(crate) const PROFILES_DIR: &str = "profiles";
+const PROFILES_DIR: &str = "profiles";
 
 pub(crate) fn sanitize_profile_name(name: &str) -> String {
     name.chars()
@@ -73,14 +83,19 @@ pub(crate) fn sanitize_profile_name(name: &str) -> String {
         .to_string()
 }
 
-fn editable_profile_path(name: &str, current: &str, load_failed: bool) -> Result<PathBuf, String> {
+fn editable_profile_path(
+    dir: &Path,
+    name: &str,
+    current: &str,
+    load_failed: bool,
+) -> Result<PathBuf, String> {
     let safe_name = sanitize_profile_name(name);
     if load_failed || safe_name.is_empty() || safe_name != name || name != current {
         return Err("Select a valid profile before editing it".into());
     }
     let filename = format!("{safe_name}.json");
     platform::files::validate_component(&filename)?;
-    Ok(Path::new(PROFILES_DIR).join(filename))
+    Ok(dir.join(filename))
 }
 
 fn missing_archives(selected: &HashSet<String>, catalog: &[ModMeta]) -> Vec<String> {
@@ -196,10 +211,12 @@ const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
 
 type ConflictJob = (Arc<Index>, HashSet<String>);
 type ConflictResult = Overlaps;
+type ApplyResult = Result<(usize, String), String>;
 
 pub(crate) struct AppState {
     pub(crate) config: Config,
     config_file: Result<config::app_config::AppConfigFile, String>,
+    pub(crate) profiles_dir: PathBuf,
     map_previews: Option<PathBuf>,
     preview_cache: Option<mods::PreviewCache>,
     mod_preview_dir: Option<std::sync::Arc<tempfile::TempDir>>,
@@ -218,6 +235,7 @@ pub(crate) struct AppState {
     pub(crate) show_settings: bool,
     pub(crate) show_new_profile_input: bool,
     pub(crate) server: server::Supervisor,
+    apply_worker: Option<std::thread::JoinHandle<ApplyResult>>,
     pub(crate) server_logs: Vec<String>,
     pub(crate) show_console: bool,
     pub(crate) show_server_config: bool,
@@ -243,20 +261,24 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
-    pub(crate) fn new(map_previews: Option<PathBuf>) -> Self {
-        let _ = fs::create_dir_all(PROFILES_DIR);
+    pub(crate) fn new(data_dir: &Path, map_previews: Option<PathBuf>) -> Self {
+        let profiles_dir = data_dir.join(PROFILES_DIR);
+        let _ = fs::create_dir_all(&profiles_dir);
         let (config_file, config) =
-            match config::app_config::AppConfigFile::load(Path::new(CONFIG_FILE)) {
+            match config::app_config::AppConfigFile::load(&data_dir.join(CONFIG_FILE)) {
                 Ok((file, config)) => (Ok(file), config),
                 Err(error) => (Err(error), Config::default()),
             };
 
-        let is_first_run = config.storage_path.is_empty() || config.target_path.is_empty();
+        let is_first_run = config.storage_path.is_empty()
+            || config.target_path.is_empty()
+            || config.server_bin_path.is_empty();
 
         let preview_cache = map_previews.as_deref().and_then(mods::PreviewCache::open);
         let mut state = Self {
             config,
             config_file,
+            profiles_dir,
             preview_cache,
             map_previews,
             mod_preview_dir: None,
@@ -275,6 +297,7 @@ impl AppState {
             show_settings: is_first_run || std::env::args().any(|a| a == "--test-settings"),
             show_new_profile_input: false,
             server: server::Supervisor::default(),
+            apply_worker: None,
             server_logs: Vec::new(),
             show_console: false,
             show_server_config: false,
@@ -394,6 +417,9 @@ impl AppState {
     }
 
     pub(crate) fn save_config(&mut self, next: Config) -> Result<(), String> {
+        if self.is_applying() {
+            return Err("Wait for the current deployment before changing paths".into());
+        }
         self.config_file
             .as_mut()
             .map_err(|e| e.clone())?
@@ -680,10 +706,12 @@ impl AppState {
 
     pub(crate) fn scan_presets(&mut self) {
         self.presets.clear();
-        if !fs::symlink_metadata(PROFILES_DIR).is_ok_and(|m| platform::files::is_plain_dir(&m)) {
+        if !fs::symlink_metadata(&self.profiles_dir)
+            .is_ok_and(|m| platform::files::is_plain_dir(&m))
+        {
             return;
         }
-        if let Ok(entries) = fs::read_dir(PROFILES_DIR) {
+        if let Ok(entries) = fs::read_dir(&self.profiles_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("json")
@@ -726,7 +754,7 @@ impl AppState {
             if safe_name.is_empty() || safe_name != name {
                 return Err("Invalid profile name".into());
             }
-            let dir = Path::new(PROFILES_DIR);
+            let dir = self.profiles_dir.as_path();
             if !platform::files::is_plain_dir(
                 &fs::symlink_metadata(dir).map_err(|e| e.to_string())?,
             ) {
@@ -760,7 +788,12 @@ impl AppState {
     }
 
     pub(crate) fn save_preset_by_name(&mut self, name: &str) -> Result<(), String> {
-        let path = editable_profile_path(name, &self.current_preset, self.profile_load_failed)?;
+        let path = editable_profile_path(
+            &self.profiles_dir,
+            name,
+            &self.current_preset,
+            self.profile_load_failed,
+        )?;
         let mut mods_vec: Vec<&String> = self.active_mods.iter().collect();
         for name in &mods_vec {
             filesystem::deployment::validate_name(name)?;
@@ -778,7 +811,12 @@ impl AppState {
     }
 
     pub(crate) fn delete_preset_by_name(&mut self, name: &str) -> Result<PathBuf, String> {
-        let path = editable_profile_path(name, &self.current_preset, self.profile_load_failed)?;
+        let path = editable_profile_path(
+            &self.profiles_dir,
+            name,
+            &self.current_preset,
+            self.profile_load_failed,
+        )?;
         let expected = self
             .profile_snapshot
             .as_deref()
@@ -814,12 +852,15 @@ impl AppState {
     }
 
     pub(crate) fn ensure_server_idle(&self) -> Result<(), String> {
+        if self.is_applying() {
+            return Err("Wait for the current deployment to finish".into());
+        }
         self.config_file
             .as_ref()
             .map_err(|e| e.clone())?
             .ensure_current()?;
         self.server.can_start()?;
-        platform::ensure_no_external_server()
+        platform::ensure_no_external_server(Path::new(&self.config.server_bin_path))
     }
 
     pub(crate) fn push_server_log(&mut self, line: String) {
@@ -830,7 +871,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn activate(&self) -> Result<usize, String> {
+    pub(crate) fn is_applying(&self) -> bool {
+        self.apply_worker.is_some()
+    }
+
+    pub(crate) fn start_apply(&mut self) -> Result<(), String> {
+        self.ensure_server_idle()?;
         self.ensure_catalog_ready()?;
         if !self.conflicts_ready {
             return Err("Wait for successful conflict analysis".into());
@@ -838,29 +884,81 @@ impl AppState {
         if self.profile_load_failed || self.current_preset.is_empty() {
             return Err("Select or create a valid profile before applying mods".into());
         }
-        self.verify_archives(&self.active_mods)?;
-        filesystem::deployment::apply(
-            Path::new(&self.config.storage_path),
-            Path::new(&self.config.target_path),
-            &self.active_mods,
-        )
+        let selected = self.active_mods.clone();
+        let items = self.selected_archives(&selected)?;
+        let config = self.config.clone();
+        let profile = self.current_preset.clone();
+        self.apply_worker = Some(
+            std::thread::Builder::new()
+                .name("beamforge-deploy".into())
+                .spawn(move || {
+                    let storage = Path::new(&config.storage_path);
+                    let target = Path::new(&config.target_path);
+                    verify_archive_items(storage, &items)?;
+                    let expected: HashMap<_, _> = items
+                        .iter()
+                        .map(|item| {
+                            item.stamp
+                                .clone()
+                                .map(|stamp| (item.filename.clone(), stamp))
+                                .ok_or_else(|| {
+                                    format!("Missing scan identity for {}", item.filename)
+                                })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    platform::ensure_no_external_server(Path::new(&config.server_bin_path))?;
+                    filesystem::deployment::apply(
+                        storage,
+                        target,
+                        &selected,
+                        Path::new(&config.server_bin_path),
+                        &expected,
+                    )
+                    .map(|count| (count, profile))
+                })
+                .map_err(|e| format!("Cannot start deployment worker: {e}"))?,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn poll_apply(&mut self) -> Option<ApplyResult> {
+        if self
+            .apply_worker
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+        {
+            self.finish_apply()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn finish_apply(&mut self) -> Option<ApplyResult> {
+        self.apply_worker.take().map(|worker| {
+            worker.join().unwrap_or_else(|_| {
+                Err("Deployment worker interrupted; inspect the target before retrying".into())
+            })
+        })
+    }
+
+    fn selected_archives(&self, names: &HashSet<String>) -> Result<Vec<ModMeta>, String> {
+        names
+            .iter()
+            .map(|name| {
+                filesystem::deployment::validate_name(name)?;
+                self.all_mods
+                    .iter()
+                    .find(|item| &item.filename == name)
+                    .cloned()
+                    .ok_or_else(|| format!("Selected archive is missing or invalid: {name}"))
+            })
+            .collect()
     }
 
     pub(crate) fn verify_archives(&self, names: &HashSet<String>) -> Result<(), String> {
         self.ensure_catalog_ready()?;
-        for name in names {
-            filesystem::deployment::validate_name(name)?;
-            let item = self
-                .all_mods
-                .iter()
-                .find(|m| &m.filename == name)
-                .ok_or_else(|| format!("Selected archive is missing or invalid: {name}"))?;
-            let path = Path::new(&self.config.storage_path).join(name);
-            item.verify_scanned_file(&path)?;
-            mods::archive::open(&path)?;
-            item.verify_scanned_file(&path)?;
-        }
-        Ok(())
+        let items = self.selected_archives(names)?;
+        verify_archive_items(Path::new(&self.config.storage_path), &items)
     }
 
     pub(crate) fn sync_ui(&mut self, ui: &AppWindow) {
@@ -878,6 +976,7 @@ impl AppState {
 
         let running = self.is_server_running();
         ui.set_server_running(running);
+        ui.set_applying(self.is_applying());
         ui.set_server_stop_phase(self.server.stop_phase());
 
         ui.set_presets(ModelRc::new(VecModel::from(self.presets.clone())));
@@ -1080,6 +1179,25 @@ impl AppState {
 mod tests {
     use super::*;
     #[test]
+    fn deployment_worker_blocks_path_changes_and_preserves_snapshot_result() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = AppState::new(root.path(), None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.apply_worker = Some(std::thread::spawn(move || {
+            rx.recv().unwrap();
+            Ok((2, "track".into()))
+        }));
+        assert!(app.is_applying());
+        assert!(app.poll_apply().is_none());
+        assert!(app.save_config(Config::default()).is_err());
+        assert!(app.ensure_server_idle().is_err());
+        assert!(!root.path().join(CONFIG_FILE).exists());
+        tx.send(()).unwrap();
+        assert_eq!(app.finish_apply().unwrap().unwrap(), (2, "track".into()));
+        assert!(!app.is_applying());
+    }
+
+    #[test]
     fn draft_comparison_uses_exact_sets_and_initial_empty_state() {
         let selected = HashSet::from(["a.zip".into(), "b.zip".into()]);
         assert!(!selection_changed(&HashSet::new(), None));
@@ -1102,13 +1220,13 @@ mod tests {
     #[test]
     fn only_selected_valid_profile_can_be_edited() {
         assert_eq!(
-            editable_profile_path("A", "A", false).unwrap(),
+            editable_profile_path(Path::new(PROFILES_DIR), "A", "A", false).unwrap(),
             Path::new(PROFILES_DIR).join("A.json")
         );
-        assert!(editable_profile_path("B", "A", false).is_err());
-        assert!(editable_profile_path("A", "A", true).is_err());
-        assert!(editable_profile_path("", "", false).is_err());
-        assert!(editable_profile_path("../A", "../A", false).is_err());
+        assert!(editable_profile_path(Path::new(PROFILES_DIR), "B", "A", false).is_err());
+        assert!(editable_profile_path(Path::new(PROFILES_DIR), "A", "A", true).is_err());
+        assert!(editable_profile_path(Path::new(PROFILES_DIR), "", "", false).is_err());
+        assert!(editable_profile_path(Path::new(PROFILES_DIR), "../A", "../A", false).is_err());
     }
 
     #[test]

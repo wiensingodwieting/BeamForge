@@ -1,9 +1,21 @@
-//! Deployment API: Linux implementation; Windows mutations remain disabled.
+//! Managed deployment: Linux links, Windows owned copies.
 use crate::platform::files::validate_component;
+
+pub(crate) fn is_zip_name(name: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        name.rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("zip"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        name.ends_with(".zip")
+    }
+}
 
 pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     validate_component(name)?;
-    if !name.ends_with(".zip") {
+    if !is_zip_name(name) {
         return Err(format!("Invalid mod filename: {name:?}"));
     }
     Ok(())
@@ -13,9 +25,37 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 #[path = "deployment_linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{apply, delete_archive, verify_applied};
+pub(crate) use linux::{delete_archive, verify_applied};
+#[cfg(target_os = "linux")]
+pub(crate) fn apply(
+    storage: &std::path::Path,
+    target: &std::path::Path,
+    active: &std::collections::HashSet<String>,
+    server_bin: &std::path::Path,
+    expected: &std::collections::HashMap<String, crate::platform::files::FileStamp>,
+) -> Result<usize, String> {
+    for name in active {
+        validate_name(name)?;
+        if expected.get(name)
+            != Some(
+                &crate::platform::files::FileStamp::at(&storage.join(name))
+                    .map_err(|e| e.to_string())?,
+            )
+        {
+            return Err(format!("Storage archive changed: {name}; refresh first"));
+        }
+    }
+    crate::platform::ensure_no_external_server(server_bin)?;
+    linux::apply(storage, target, active)
+}
 
-#[cfg(any(not(target_os = "linux"), test))]
+#[cfg(target_os = "windows")]
+#[path = "deployment_windows.rs"]
+mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{apply, delete_archive, verify_applied};
+
+#[cfg(any(not(any(target_os = "linux", target_os = "windows")), test))]
 mod disabled {
     use std::{collections::HashSet, path::Path};
 
@@ -52,5 +92,15 @@ mod disabled {
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 1);
     }
 }
-#[cfg(not(target_os = "linux"))]
-pub(crate) use disabled::{apply, delete_archive, verify_applied};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) use disabled::{delete_archive, verify_applied};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn apply(
+    storage: &std::path::Path,
+    target: &std::path::Path,
+    active: &std::collections::HashSet<String>,
+    _: &std::path::Path,
+    _: &std::collections::HashMap<String, crate::platform::files::FileStamp>,
+) -> Result<usize, String> {
+    disabled::apply(storage, target, active)
+}

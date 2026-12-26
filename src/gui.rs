@@ -1,6 +1,6 @@
 //! Slint event wiring and application lifecycle.
 use crate::{
-    app::{sanitize_profile_name, AppState, PROFILES_DIR},
+    app::{sanitize_profile_name, AppState},
     config::{self, load_server_config_toml, save_server_config_toml},
     filesystem, platform, profiles, AppWindow, MapItem,
 };
@@ -113,9 +113,10 @@ fn close_config(ui: &AppWindow) {
     ui.set_preview_map_img(slint::Image::default());
 }
 
-pub(crate) fn run() -> Result<(), slint::PlatformError> {
+pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
-    ui.set_deployment_supported(cfg!(target_os = "linux"));
+    ui.set_deployment_supported(cfg!(any(target_os = "linux", target_os = "windows")));
+    ui.set_windows_platform(cfg!(target_os = "windows"));
     {
         let timer = slint::Timer::default();
         let weak = ui.as_weak();
@@ -141,6 +142,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         .map_err(|e| eprintln!("Cannot create map preview directory: {e}"))
         .ok();
     let state = Rc::new(RefCell::new(AppState::new(
+        data_dir,
         map_previews.as_ref().map(|dir| dir.path().to_owned()),
     )));
 
@@ -173,7 +175,14 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let ui_weak = ui.as_weak();
         let confirmation = confirmation.clone();
         ui.window().on_close_requested(move || {
-            if state.borrow().is_server_running() {
+            if state.borrow().is_applying() {
+                show_toast(
+                    &ui_weak,
+                    "Wait for the current deployment before closing".into(),
+                    true,
+                );
+                slint::CloseRequestResponse::KeepWindowShown
+            } else if state.borrow().is_server_running() {
                 show_toast(
                     &ui_weak,
                     "Stop the managed server before closing BeamForge".into(),
@@ -217,6 +226,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 let was_catalog_ready = st.catalog_ready;
                 let catalog_changed = st.poll_catalog();
                 let (previews_changed, map_previews_changed) = st.poll_previews();
+                let applied = st.poll_apply();
                 let new_lines = st.server.poll();
                 let running = st.is_server_running();
                 let logs_updated = !new_lines.is_empty();
@@ -225,6 +235,13 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 }
 
                 if let Some(ui) = ui_weak.upgrade() {
+                    if let Some(result) = applied {
+                        ui.set_applying(false);
+                        match result {
+                            Ok((count, profile)) => show_toast(&ui_weak, format!("Applied {count} archives from '{profile}' at Apply; later edits not deployed"), false),
+                            Err(e) => show_toast(&ui_weak, format!("Apply error: {e}"), true),
+                        }
+                    }
                     if catalog_changed || previews_changed {
                         st.sync_mods_ui(&ui);
                         if catalog_changed && !st.catalog_ready {
@@ -355,7 +372,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 return;
             }
             let mut st = state.borrow_mut();
-            let path = Path::new(PROFILES_DIR).join(format!("{}.json", clean_name));
+            let path = st.profiles_dir.join(format!("{}.json", clean_name));
             if clean_name.as_str() != name.as_str() || fs::symlink_metadata(&path).is_ok() {
                 show_toast(&ui_weak, "Invalid or existing profile name".into(), true);
                 return;
@@ -617,24 +634,13 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 );
                 return;
             }
-            if let Err(e) = st.ensure_server_idle() {
-                show_toast(&ui_weak, format!("Cannot apply mods: {e}"), true);
-                return;
-            }
-            if let Some(ui) = ui_weak.upgrade() {
-                match st.activate() {
-                    Ok(count) => {
-                        st.sync_ui(&ui);
-                        show_toast(
-                            &ui_weak,
-                            format!("Applied {count} managed links; profile not saved"),
-                            false,
-                        );
-                    }
-                    Err(e) => {
-                        show_toast(&ui_weak, format!("Apply error: {}", e), true);
+            match st.start_apply() {
+                Ok(()) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_applying(true);
                     }
                 }
+                Err(e) => show_toast(&ui_weak, format!("Cannot apply mods: {e}"), true),
             }
         });
     }
@@ -696,14 +702,18 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     return;
                 }
             };
+            if let Err(e) = st.ensure_server_idle() {
+                show_toast(&ui_weak, format!("Cannot start server: {e}"), true);
+                return;
+            }
             match st.server.launch(launch) {
                 Ok(()) => {
                     st.push_server_log(
-                        format!("--- Managed process launched with {count} applied links; readiness not checked ---"),
+                        format!("--- Managed process launched with {count} applied archives; readiness not checked ---"),
                     );
                     show_toast(
                         &ui_weak,
-                        format!("Started applied deployment ({count} links); readiness not checked"),
+                        format!("Started applied deployment ({count} archives); readiness not checked"),
                         false,
                     );
                 }
@@ -1085,7 +1095,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         let ui_weak = ui.as_weak();
         ui.on_pick_server_bin(move || {
-            if let Some(file) = rfd::FileDialog::new().pick_file() {
+            let picker = rfd::FileDialog::new();
+            #[cfg(target_os = "windows")]
+            let picker = picker.add_filter("BeamMP Server", &["exe"]);
+            if let Some(file) = picker.pick_file() {
                 let mut st = state.borrow_mut();
                 if st.is_server_running() {
                     show_toast(
@@ -1115,6 +1128,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     let result = ui.run();
     if result.is_ok() {
         state.borrow().save_grid_view(ui.get_grid_view());
+    }
+    if let Some(Err(e)) = state.borrow_mut().finish_apply() {
+        eprintln!("Deployment did not finish: {e}");
     }
     if let Err(e) = state.borrow_mut().server.shutdown() {
         eprintln!("Managed server shutdown failed: {e}");

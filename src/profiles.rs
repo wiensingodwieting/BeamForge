@@ -23,12 +23,16 @@ fn parse(data: &[u8]) -> Result<Vec<String>, String> {
 
 pub(crate) fn snapshot(path: &Path) -> Result<(Vec<String>, Vec<u8>), String> {
     let parent = path.parent().ok_or("Missing profile directory")?;
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(parent)?;
     if !files::is_plain_dir(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?) {
         return Err("Profile directory is not a regular directory".into());
     }
+    #[cfg(target_os = "windows")]
+    files::check_trusted_file(path)?;
     let file = files::open_plain_file(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
-    let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
+    let stamp = files::FileStamp::from_file(&file).map_err(|e| e.to_string())?;
     if meta.len() > MAX_PROFILE_BYTES as u64 {
         return Err("Profile exceeds 2 MiB".into());
     }
@@ -68,6 +72,8 @@ fn check_snapshot(path: &Path, expected: Option<&[u8]>) -> Result<(), String> {
 // never automatically pruned; restoration is an explicit offline operation.
 fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     let parent = path.parent().ok_or("Missing profile directory")?;
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(parent)?;
     let name = path.file_name().ok_or("Missing profile filename")?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".beamforge-profile-backup-");
@@ -93,6 +99,8 @@ fn backup(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 pub(crate) fn save(path: &Path, data: &[u8], expected: Option<&[u8]>) -> Result<(), String> {
     parse(data)?;
     let parent = path.parent().ok_or("Missing profile directory")?;
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(parent)?;
     if !files::is_plain_dir(&fs::symlink_metadata(parent).map_err(|e| e.to_string())?) {
         return Err("Profile directory must not be a symlink".into());
     }
@@ -144,6 +152,8 @@ pub(crate) fn save(path: &Path, data: &[u8], expected: Option<&[u8]>) -> Result<
 pub(crate) fn archive(path: &Path, expected: &[u8]) -> Result<PathBuf, String> {
     check_snapshot(path, Some(expected))?;
     let parent = path.parent().ok_or("Missing profile directory")?;
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(parent)?;
     let name = path
         .file_name()
         .and_then(|n| n.to_str())

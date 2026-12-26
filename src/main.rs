@@ -71,7 +71,7 @@ fn main() -> std::process::ExitCode {
         };
     }
     // Keep the guard alive until the GUI and its state have been dropped.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let _instance_guard = match platform::instance::acquire() {
         Ok(guard) => guard,
         Err(error) => {
@@ -81,7 +81,14 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    match gui::run() {
+    let data_dir = match config::data_dir::resolve() {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Cannot open BeamForge data directory: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match gui::run(&data_dir) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Cannot run BeamForge: {error}");

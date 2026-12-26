@@ -31,9 +31,22 @@ fn check_path(path: &Path, directory: bool) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn check_path(path: &Path, directory: bool) -> Result<(), String> {
+    if directory {
+        platform::files::check_trusted_directory_tree(path)
+    } else {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+            Ok(_) => platform::files::check_trusted_file(path),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn check_path(_: &Path, _: bool) -> Result<(), String> {
-    Err("Managed launch requires Linux".into())
+    Err("Managed launch unsupported on this platform".into())
 }
 
 pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
@@ -53,6 +66,8 @@ pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
     platform::files::check_trusted_directory_tree(&client)?;
     check_path(&resources, true)?;
     check_path(&client, true)?;
+    #[cfg(target_os = "windows")]
+    check_path(target, true)?;
     if client.canonicalize().map_err(|e| e.to_string())?
         != target.canonicalize().map_err(|e| e.to_string())?
     {
@@ -66,6 +81,8 @@ pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
         .map_err(|e| e.to_string())?
         .join("ServerConfig.toml");
     let mut file = platform::files::create_private_file(&path).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    platform::files::check_private_file(&path)?;
     file.write_all(bytes)
         .and_then(|_| file.sync_all())
         .map_err(|e| e.to_string())?;
@@ -74,7 +91,14 @@ pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
     command.arg(arg);
     // The editor and deployment must see the same settings as the server.
     for (key, _) in std::env::vars_os() {
-        if key.as_encoded_bytes().starts_with(b"BEAMMP_") {
+        #[cfg(target_os = "windows")]
+        let beammp = key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("BEAMMP_");
+        #[cfg(not(target_os = "windows"))]
+        let beammp = key.as_encoded_bytes().starts_with(b"BEAMMP_");
+        if beammp {
             command.env_remove(key);
         }
     }
@@ -200,5 +224,55 @@ mod tests {
         fs::remove_file(&db).unwrap();
         std::os::unix::fs::symlink(&source, &db).unwrap();
         assert!(prepare(&bin, &client).is_err());
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = platform::files::preview_tempdir().unwrap();
+        let server = root.path().join("BeamMP-Server.exe");
+        let client = root.path().join("Resources/Client");
+        fs::create_dir_all(&client).unwrap();
+        fs::write(&server, b"fixture executable").unwrap();
+        fs::write(
+            root.path().join("ServerConfig.toml"),
+            b"[General]\nResourceFolder='Resources'\nAuthKey='fixture-key'\n",
+        )
+        .unwrap();
+        (root, server, client)
+    }
+
+    #[test]
+    fn windows_launch_prepares_private_config_and_checks_target() {
+        let (root, server, client) = fixture();
+        let launch = prepare(&server, &client).unwrap();
+        let private = launch.session.path().join("ServerConfig.toml");
+        platform::files::check_private_file(&private).unwrap();
+        assert_eq!(
+            fs::read(&private).unwrap(),
+            fs::read(root.path().join("ServerConfig.toml")).unwrap()
+        );
+        drop(launch);
+        assert!(!private.exists());
+        assert!(prepare(&server, root.path()).is_err());
+        assert!(prepare(&root.path().join("server.cmd"), &client).is_err());
+    }
+
+    #[test]
+    fn windows_launch_rejects_hardlinked_executable_and_config() {
+        let (root, server, client) = fixture();
+        let alias = root.path().join("alias.exe");
+        fs::hard_link(&server, &alias).unwrap();
+        assert!(prepare(&server, &client).is_err());
+        fs::remove_file(&alias).unwrap();
+        assert!(prepare(&server, &client).is_ok());
+
+        let source = root.path().join("ServerConfig.toml");
+        fs::hard_link(&source, client.join("mods.json")).unwrap();
+        assert!(prepare(&server, &client).is_err());
     }
 }

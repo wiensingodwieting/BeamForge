@@ -3,6 +3,8 @@ use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn server_command(bin: &Path) -> Result<Command, String> {
+    #[cfg(target_os = "windows")]
+    files::check_trusted_file(bin)?;
     let bin = bin
         .canonicalize()
         .map_err(|e| format!("Invalid server path: {e}"))?;
@@ -27,14 +29,14 @@ fn unsupported_command(_: &Path) -> Result<Command, String> {
 
 // Advisory preflight, not a proof of exclusive access to the server's files.
 // Never stop external processes. Refuse mutations if detection is unavailable.
-pub(crate) fn ensure_no_external_server() -> Result<(), String> {
+pub(crate) fn ensure_no_external_server(_server_bin: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         linux::ensure_no_external_server()
     }
     #[cfg(target_os = "windows")]
     {
-        windows::ensure_no_external_server()
+        windows::ensure_no_external_server(_server_bin)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     Err("External server detection unsupported on this platform".into())
@@ -47,6 +49,9 @@ mod windows;
 
 pub(crate) mod files;
 #[cfg(target_os = "linux")]
+pub(crate) mod instance;
+#[cfg(target_os = "windows")]
+#[path = "instance_windows.rs"]
 pub(crate) mod instance;
 
 /// Request a desktop application; success means the request was launched.

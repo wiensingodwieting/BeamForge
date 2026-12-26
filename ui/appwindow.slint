@@ -257,9 +257,11 @@ export component AppWindow inherits Window {
     in-out property <int> active_count: 0;
     in-out property <int> inactive_count: 0;
     in-out property <string> total_size_str: "0 B";
+    in property <bool> windows_platform: false;
     in property <bool> deployment_supported: true;
-    private property <bool> config_editable: root.deployment_supported && !root.server_running;
+    private property <bool> config_editable: root.deployment_supported && !root.server_running && !root.applying;
     in property <bool> profile_load_failed: false;
+    in property <bool> applying: false;
     in-out property <bool> server_running: false;
     in-out property <int> server_stop_phase: 0;
     in-out property <bool> show_settings: false;
@@ -653,12 +655,12 @@ export component AppWindow inherits Window {
                                     background: !start_touch.enabled ? #272c35 : root.server_running ? (start_touch.has-hover ? #b91c1c : #991b1b) : (start_touch.has-hover ? #2563eb : #1d4ed8);
 
                                     start_touch := TouchArea {
-                                        enabled: root.server_running ? (root.server_stop_phase == 0 || root.server_stop_phase == 2) : root.catalog_ready && root.deployment_supported;
+                                        enabled: !root.applying && (root.server_running ? (root.server_stop_phase == 0 || root.server_stop_phase == 2) : root.catalog_ready && root.deployment_supported);
                                         clicked => { root.toggle_server(root.server_running ? (root.server_stop_phase == 2 ? 2 : 1) : 0); }
                                     }
 
                                     Text {
-                                        text: root.server_running ? (root.server_stop_phase == 0 ? "STOP SERVER" : (root.server_stop_phase == 1 ? "STOPPING..." : (root.server_stop_phase == 2 ? "FORCE STOP" : (root.server_stop_phase == 3 ? "FORCE SENT" : "PIPES ACTIVE")))) : (!root.deployment_supported ? "START UNAVAILABLE" : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG"));
+                                        text: root.applying ? "APPLYING MODS…" : (root.server_running ? (root.server_stop_phase == 0 ? "STOP SERVER" : (root.server_stop_phase == 1 ? "STOPPING..." : (root.server_stop_phase == 2 ? "FORCE STOP" : (root.server_stop_phase == 3 ? "FORCE SENT" : "PIPES ACTIVE")))) : (!root.deployment_supported ? "START UNAVAILABLE" : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG")));
                                         color: #ffffff;
                                         font-size: 11px;
                                         font-weight: 700;
@@ -749,9 +751,9 @@ export component AppWindow inherits Window {
                             clicked => { root.refresh_mods(); }
                         }
                         ActionButton {
-                            text: "Apply mods";
+                            text: root.applying ? "Applying…" : "Apply mods";
                             is_primary: true;
-                            action_enabled: root.deployment_supported && root.catalog_ready && root.conflicts_ready && !root.server_running && !root.profile_load_failed && root.current_preset != "" && root.missing_count == 0;
+                            action_enabled: root.deployment_supported && root.catalog_ready && root.conflicts_ready && !root.server_running && !root.applying && !root.profile_load_failed && root.current_preset != "" && root.missing_count == 0;
                             clicked => { root.apply_mods(); }
                         }
                     }
@@ -911,21 +913,21 @@ export component AppWindow inherits Window {
                 // Path options
                 PathField {
                     title: "Storage (Archive of all .zip mods)";
-                    can_browse: !root.server_running;
+                    can_browse: !root.server_running && !root.applying;
                     path_val: root.storage_path;
                     pick => { root.pick_storage(); }
                 }
 
                 PathField {
                     title: "Server Target (Resources/Client)";
-                    can_browse: !root.server_running;
+                    can_browse: !root.server_running && !root.applying;
                     path_val: root.target_path;
                     pick => { root.pick_target(); }
                 }
 
                 PathField {
-                    title: "Server Script / Executable (start-server.sh)";
-                    can_browse: !root.server_running;
+                    title: root.windows_platform ? "Server executable (.exe)" : "Server script / executable";
+                    can_browse: !root.server_running && !root.applying;
                     path_val: root.server_bin_path;
                     pick => { root.pick_server_bin(); }
                 }
@@ -947,7 +949,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         Text {
-                            text: root.server_running ? "Stop the managed server before changing these paths." : (root.deployment_supported ? "Storage holds your mod ZIPs. Apply links the selected archives into the configured server target without duplicating them." : "Profiles and library browsing are available. Server deployment and managed start are not supported on this platform.");
+                            text: root.server_running ? "Stop the managed server before changing these paths." : (root.deployment_supported ? (root.windows_platform ? "Apply copies the selected archives into the server target. Storage originals stay untouched; enough free disk space is required." : "Apply links the selected archives into the server target without duplicating them.") : "Profiles and library browsing are available. Server deployment and managed start are not supported on this platform.");
                             color: #9ca3af;
                             font-size: 11px;
                             wrap: word-wrap;

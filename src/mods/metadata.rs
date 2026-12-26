@@ -35,7 +35,11 @@ impl ModMeta {
 }
 
 fn clean_mod_name(filename: &str) -> String {
-    let mut s = filename.trim_end_matches(".zip");
+    let mut s = if crate::filesystem::deployment::is_zip_name(filename) {
+        &filename[..filename.len() - 4]
+    } else {
+        filename
+    };
     if let Some((prefix, suffix)) = s.rsplit_once('-') {
         if !prefix.is_empty() && suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -352,5 +356,11 @@ mod mod_name_tests {
         assert_eq!(clean_mod_name("car-1234567g.zip"), "car-1234567g");
         assert_eq!(clean_mod_name("-deadbeef.zip"), "-deadbeef");
         assert_eq!(clean_mod_name("car-123456789.zip"), "car-123456789");
+    }
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn upper_case_zip_suffix_does_not_change_unicode_title() {
+        assert_eq!(clean_mod_name("машина.ZIP"), "машина");
+        assert_eq!(clean_mod_name("map.Zip"), "map");
     }
 }

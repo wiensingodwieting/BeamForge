@@ -1,8 +1,9 @@
-# Application settings and deployment recovery (Linux)
+# Application settings and deployment recovery
 
 ## Settings
 
-`config.json` remains in the existing application working directory. A missing
+On Linux, `config.json` remains in the existing application working directory.
+On Windows, settings and profiles live under `%LOCALAPPDATA%\BeamForge`. A missing
 file is a first run; malformed JSON, a non-object, an oversized file (>1 MiB),
 a symbolic link or an unreadable file is an error. BeamForge preserves the file,
 shows an error, and refuses to persist changes in that session. Back up and
@@ -17,10 +18,14 @@ checking, not an inter-process lock or protection from an attacker who can mutat
 the same directory between checks. Linux syncs the parent directory after publishing settings. An error after
 publication means the result may already be visible; restart and inspect it.
 Actual power-loss durability is not yet verified. Linux uses O_NOFOLLOW/O_NONBLOCK for leaf reads.
-Windows ACL and path-race behavior still require native tests. XDG/AppData data
-migration is not part of this change.
+Windows checks trusted directories and file ACLs. Existing experimental Windows
+data is not silently imported. Close BeamForge, back up the old config.json and
+profiles, and copy only verified regular files to the new data directory when
+the destination does not already exist. Select the new absolute paths in the GUI
+if a previous config used relative paths. Never overwrite existing settings or
+profile names. Linux path migration is not part of this change.
 
-## Pending deployment
+## Pending deployment (Linux)
 
 The target mod directory may contain `.beamforge-transaction` following an
 interrupted Apply, a failed rollback or a cleanup error. BeamForge intentionally
@@ -70,7 +75,7 @@ safety behavior. Actual power-loss testing remains required.
 This procedure is intentionally conservative. It is not automatic recovery,
 not full multi-file atomicity, and not protection against hostile concurrent
 modification by another process of the same user. Complete TOCTOU protection,
-strong source identity (including after deployment), legacy migration tooling, and Windows deployment remain open.
+strong source identity (including after deployment), legacy migration tooling, and complete native Windows verification remain open.
 
 PATCH-0011 adds a metadata-based stale archive check before Apply/Start,
 not a cryptographic content guarantee. Refresh after replacing an archive.
@@ -91,7 +96,7 @@ a crash still requires the existing external-process preflight.
 
 File opens on Linux compare metadata before and after opening. External
 writers can still race the final check; metadata stamps do not guarantee
-immutable content. Windows is not changed into a supported deployment backend.
+immutable content. Windows uses a separate managed-copy backend described below.
 
 ## PATCH-0012: profile and archive safety
 
@@ -134,3 +139,26 @@ They do not pin all ancestor directories or prevent arbitrary same-user races,
 changes to a hard-linked ZIP, or a server launched externally after preflight.
 Full BF-05/BF-06 testing and additional containment remain open. ZIP resource
 limits, GUI blocking I/O and graceful server shutdown are separate work.
+
+## Pending deployment (Windows candidate)
+
+Windows stores source and deployed-copy identities in its own
+`.beamforge-managed.json` manifest. It makes new files under
+`.beamforge-transaction/new`, moves previous owned copies into `backup`,
+and publishes a new manifest without overwriting foreign files. The pending
+directory blocks Apply and Start. A failed rollback, interrupted copy or
+cleanup failure may leave a partial journal or a bare marker.
+
+Stop every BeamMP instance using the target and close BeamForge. Keep the
+entire pending directory, current manifest, target files and source library
+intact. Make a separate backup without following reparse points or modifying
+the source archives. Compare before.json, before.present, after.json and commit.json (if present),
+staged files, backups, and current manifest. If any record is missing,
+inconsistent or ambiguous, do not delete the marker to bypass the guard. Use a
+fresh, empty, private Client directory for a new deployment or obtain assistance
+reconciling the old one. Do not copy a manifest into a new directory: identities
+are bound to the original roots. Never overwrite or delete an unrelated ZIP.
+
+Windows transaction cleanup and rollback are tested separately from Linux
+directory fsync. Power loss, forced process termination and hostile concurrent
+same-user writes are not guaranteed to be recoverable automatically.

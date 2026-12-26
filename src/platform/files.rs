@@ -1,5 +1,12 @@
-//! Portable filesystem primitives. Windows ACLs are inherited, not synthesized.
+//! Portable filesystem primitives.
+#[cfg(target_os = "windows")]
+#[path = "windows_files.rs"]
+mod windows;
 use std::{fs, io, path::Path};
+#[cfg(target_os = "windows")]
+pub(crate) use windows::{
+    check_private_file, check_trusted_directory_tree, check_trusted_file, current_user_sid_string,
+};
 
 pub(crate) fn validate_component(name: &str) -> Result<(), String> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
@@ -109,6 +116,12 @@ pub(crate) fn open_plain_file(path: &Path) -> io::Result<fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = options.open(path)?;
     let opened = file.metadata()?;
     if !is_plain_file(&opened) {
@@ -135,9 +148,12 @@ pub(crate) struct FileStamp {
     modified: std::time::SystemTime,
     #[cfg(target_os = "linux")]
     identity: (u64, u64, i64, i64),
+    #[cfg(target_os = "windows")]
+    identity: (u64, [u8; 16], i64, i64),
 }
 
 impl FileStamp {
+    #[cfg(not(target_os = "windows"))]
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
         if !is_plain_file(meta) {
             return Err(io::Error::new(
@@ -155,8 +171,43 @@ impl FileStamp {
         })
     }
 
+    pub(crate) fn from_file(file: &fs::File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::from_metadata(&meta)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if !is_plain_file(&meta) {
+                return Err(io::Error::other("not a regular file"));
+            }
+            let (id, basic, standard) = windows::file_info(file)?;
+            if standard.Directory || standard.DeletePending || standard.EndOfFile < 0 {
+                return Err(io::Error::other("invalid file information"));
+            }
+            Ok(Self {
+                len: standard.EndOfFile as u64,
+                modified: meta.modified()?,
+                identity: (
+                    id.VolumeSerialNumber,
+                    id.FileId.Identifier,
+                    basic.CreationTime,
+                    basic.ChangeTime,
+                ),
+            })
+        }
+    }
+
     pub(crate) fn at(path: &Path) -> io::Result<Self> {
-        Self::from_metadata(&fs::symlink_metadata(path)?)
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self::from_metadata(&fs::symlink_metadata(path)?)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::from_file(&open_plain_file(path)?)
+        }
     }
 }
 
@@ -179,6 +230,7 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(false);
@@ -190,6 +242,7 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
+#[cfg(not(target_os = "windows"))]
 pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -201,6 +254,16 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    windows::create_private_dir(path)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn create_private_file(path: &Path) -> io::Result<fs::File> {
+    windows::create_private_file(path)
+}
+
 pub(crate) fn preview_tempdir() -> io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("beamforge-maps-");
@@ -209,7 +272,17 @@ pub(crate) fn preview_tempdir() -> io::Result<tempfile::TempDir> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    builder.tempdir()
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder.tempdir()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let parent = windows::private_temp_root()?;
+        let dir = builder.tempdir_in(&parent)?;
+        windows::check_private_temp_directory(dir.path())?;
+        Ok(dir)
+    }
 }
 
 #[cfg(test)]
@@ -235,6 +308,101 @@ mod tests {
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(open_plain_file(&link).is_err());
         assert!(FileStamp::at(&link).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_stamp_detects_same_length_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let before = FileStamp::at(&path).unwrap();
+        assert_eq!(
+            before,
+            FileStamp::from_file(&open_plain_file(&path).unwrap()).unwrap()
+        );
+        let new = root.path().join("new");
+        fs::write(&new, b"new").unwrap();
+        fs::rename(&new, &path).unwrap();
+        assert_ne!(before, FileStamp::at(&path).unwrap());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn private_creation_protects_temp_before_and_after_persist() {
+        use std::io::Write;
+        let root = preview_tempdir().unwrap();
+        let sharing = root.path().join("read-shared");
+        fs::create_dir(&sharing).unwrap();
+        let grant = std::process::Command::new("icacls.exe")
+            .arg(&sharing)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)(R)"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "ACL fixture failed: {grant:?}");
+        check_trusted_directory_tree(&sharing).unwrap();
+        let inherited = sharing.join("inherited");
+        fs::write(&inherited, b"fixture").unwrap();
+        assert!(check_private_file(&inherited).is_err());
+
+        let path = sharing.join("private");
+        let mut temp = tempfile::Builder::new()
+            .make_in(&sharing, create_private_file)
+            .unwrap();
+        check_private_file(temp.path()).unwrap();
+        temp.write_all(b"private fixture").unwrap();
+        temp.persist_noclobber(&path).unwrap();
+        check_private_file(&path).unwrap();
+        assert_eq!(
+            create_private_file(&path).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"private fixture");
+        let mut temp = tempfile::Builder::new()
+            .make_in(&sharing, create_private_file)
+            .unwrap();
+        temp.write_all(b"updated fixture").unwrap();
+        temp.persist(&path).unwrap();
+        check_private_file(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"updated fixture");
+
+        let alias = sharing.join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(check_private_file(&path).is_err());
+        assert!(check_trusted_file(&path).is_err());
+        assert_eq!(fs::read(&alias).unwrap(), b"updated fixture");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_trust_rejects_untrusted_acl_and_reparse_ancestor() {
+        let root = preview_tempdir().unwrap();
+        let good = root.path().join("good");
+        fs::create_dir(&good).unwrap();
+        let file = good.join("ServerConfig.toml");
+        fs::write(&file, b"fixture").unwrap();
+        check_private_file(&file).unwrap();
+        let grant = std::process::Command::new("icacls.exe")
+            .arg(&file)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .output()
+            .unwrap();
+        assert!(grant.status.success(), "ACL fixture failed: {grant:?}");
+        assert!(check_trusted_file(&file).is_err());
+
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "mklink /J alias good"])
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "junction fixture failed: {output:?}"
+        );
+        let alias = root.path().join("alias");
+        assert!(check_trusted_directory_tree(&alias).is_err());
+        assert!(check_trusted_file(&alias.join("ServerConfig.toml")).is_err());
+        fs::remove_dir(&alias).unwrap();
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !name.ends_with(".zip") {
+        if !deployment::is_zip_name(name) {
             continue;
         }
         if deployment::validate_name(name).is_err() {
@@ -100,6 +100,10 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         if catalog.mods.len() >= MAX_MODS {
             return Err("Storage exceeds mod count budget".into());
         }
+        #[cfg(not(target_os = "windows"))]
+        let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
+        #[cfg(target_os = "windows")]
+        let stamp = files::FileStamp::at(&path).map_err(|e| e.to_string())?;
         let mut zip = match archive::open(&path) {
             Ok(zip) => zip,
             Err(e) => {
@@ -134,7 +138,6 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
                 "Catalog metadata exceeds text budget; narrow the storage collection".into(),
             );
         }
-        let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
         let mut resources = Vec::new();
         let mut fingerprint_entries = Vec::with_capacity(zip.len());
         for i in 0..zip.len() {

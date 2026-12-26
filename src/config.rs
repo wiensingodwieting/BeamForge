@@ -1,4 +1,5 @@
 pub(crate) mod app_config;
+pub(crate) mod data_dir;
 
 use crate::platform::files;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,17 @@ impl ServerConfigEdit {
 }
 
 pub(crate) fn server_config_path(bin: &Path) -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if !bin
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Err("Select a native BeamMP Server .exe".into());
+        }
+        files::check_trusted_file(bin)?;
+    }
     let bin = bin
         .canonicalize()
         .map_err(|_| "Select an existing server executable first")?;
@@ -86,6 +98,8 @@ pub(crate) fn server_config_path(bin: &Path) -> Result<PathBuf, String> {
 }
 
 fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(path.parent().ok_or("Missing server directory")?)?;
     match fs::symlink_metadata(path) {
         Ok(m) if !files::is_plain_file(&m) => {
             return Err("Server config is not a regular file".into())
@@ -94,6 +108,8 @@ fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("Cannot inspect server config".into()),
     }
+    #[cfg(target_os = "windows")]
+    files::check_private_file(path)?;
     let mut bytes = Vec::new();
     files::open_plain_file(path)
         .map_err(|_| "Cannot open server config")?
@@ -244,6 +260,8 @@ pub(crate) fn save_server_config_toml(
     if !fs::symlink_metadata(parent).is_ok_and(|m| files::is_plain_dir(&m)) {
         return Err("Server directory must be a regular directory".into());
     }
+    #[cfg(target_os = "windows")]
+    files::check_trusted_directory_tree(parent)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".beamforge-config-");
     #[cfg(unix)]
@@ -251,9 +269,16 @@ pub(crate) fn save_server_config_toml(
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o600));
     }
+    #[cfg(not(target_os = "windows"))]
     let mut temp = builder
         .tempfile_in(parent)
         .map_err(|_| "Cannot stage server config")?;
+    #[cfg(target_os = "windows")]
+    let mut temp = builder
+        .make_in(parent, files::create_private_file)
+        .map_err(|_| "Cannot stage private server config")?;
+    #[cfg(target_os = "windows")]
+    files::check_private_file(temp.path())?;
     temp.write_all(&bytes)
         .and_then(|_| temp.as_file().sync_all())
         .map_err(|_| "Cannot write staged server config")?;

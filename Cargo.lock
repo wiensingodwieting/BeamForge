@@ -508,6 +508,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "toml_edit",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

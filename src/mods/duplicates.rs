@@ -212,8 +212,7 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 
 fn check_stamp(path: &Path, file: &File, stamp: &files::FileStamp) -> Result<(), String> {
     let current = files::FileStamp::at(path).map_err(|e| e.to_string())?;
-    let opened = files::FileStamp::from_metadata(&file.metadata().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let opened = files::FileStamp::from_file(file).map_err(|e| e.to_string())?;
     if stamp != &current || stamp != &opened {
         return Err("Archive changed since scan; Refresh before comparing".into());
     }

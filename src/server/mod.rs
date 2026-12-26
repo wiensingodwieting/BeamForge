@@ -1,4 +1,4 @@
-//! Own one direct child and, on Linux, its private process session.
+//! Own one direct child and its Linux session or Windows job.
 //! UI polling never reads or writes process pipes.
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "windows")]
+mod windows;
 
 const LOG_QUEUE: usize = 256;
 const MAX_LINE_BYTES: usize = 4096;
@@ -32,8 +34,12 @@ pub(crate) struct Supervisor {
     stop_requested: Arc<AtomicBool>,
     stop_since: Option<Instant>,
     force_sent: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     descendants_reported: bool,
+    #[cfg(target_os = "windows")]
+    job: Option<windows::Job>,
+    #[cfg(target_os = "windows")]
+    job_assigned: bool,
     poll_failed: bool,
 }
 
@@ -71,6 +77,12 @@ impl Supervisor {
         self.can_start()?;
         #[cfg(target_os = "linux")]
         linux::private_session(&mut cmd);
+        #[cfg(target_os = "windows")]
+        let job = {
+            let job = windows::Job::new().map_err(|e| format!("Cannot create server job: {e}"))?;
+            windows::Job::suspend(&mut cmd);
+            job
+        };
         self.workers.clear();
         let (log_tx, log_rx) = mpsc::sync_channel(LOG_QUEUE);
         let (command_tx, command_rx) = mpsc::sync_channel::<String>(COMMAND_QUEUE);
@@ -80,6 +92,25 @@ impl Supervisor {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Cannot launch server: {e}"))?;
+        #[cfg(target_os = "windows")]
+        {
+            let assignment = job.attach(&child);
+            self.job_assigned = assignment.is_ok();
+            if let Err(error) = assignment.and_then(|_| windows::Job::resume(&child)) {
+                // This is failed launch cleanup, never a foreign process kill.
+                if self.job_assigned {
+                    let _ = job.force_stop();
+                } else {
+                    let _ = child.kill();
+                }
+                // Retain child/job ownership if cleanup is not complete.
+                self.child = Some(child);
+                self.job = Some(job);
+                self.stop_since = Some(Instant::now());
+                return Err(format!("Cannot establish private server job: {error}"));
+            }
+            self.job = Some(job);
+        }
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let stdin = child.stdin.take();
@@ -89,7 +120,7 @@ impl Supervisor {
         self.stop_requested = Arc::new(AtomicBool::new(false));
         self.stop_since = None;
         self.force_sent = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
             self.descendants_reported = false;
         }
@@ -179,12 +210,27 @@ impl Supervisor {
         if self.stop_phase() != 2 {
             return Err("Force stop is available only after the graceful timeout".into());
         }
-        let child = self.child.as_mut().ok_or("No managed server")?;
+        let _child = self.child.as_mut().ok_or("No managed server")?;
         #[cfg(target_os = "linux")]
-        linux::kill_session_group(child)
+        linux::kill_session_group(_child)
             .map_err(|e| format!("Cannot stop owned process group: {e}"))?;
-        #[cfg(not(target_os = "linux"))]
-        child
+        #[cfg(target_os = "windows")]
+        {
+            // Direct termination only covers launch failure before assignment.
+            if self.job_assigned {
+                self.job
+                    .as_ref()
+                    .ok_or("Missing managed server job")?
+                    .force_stop()
+                    .map_err(|e| format!("Cannot stop owned server job: {e}"))?;
+            } else if _child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                _child
+                    .kill()
+                    .map_err(|e| format!("Cannot stop owned process: {e}"))?;
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        _child
             .kill()
             .map_err(|e| format!("Cannot stop owned process: {e}"))?;
         self.force_sent = true;
@@ -217,12 +263,22 @@ impl Supervisor {
         if let Some(child) = self.child.as_mut() {
             #[cfg(target_os = "linux")]
             let result = linux::poll_child(child, &mut self.descendants_reported, &mut lines);
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            let result = match &self.job {
+                Some(job) => job.poll_child(child, &mut self.descendants_reported, &mut lines),
+                None => Err(io::Error::other("Missing managed server job")),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
             let result = child.try_wait();
             match result {
                 Ok(Some(status)) => {
                     lines.push(format!("--- Managed server exited: {status} ---"));
                     self.child = None; // try_wait reaped it
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.job = None;
+                        self.job_assigned = false;
+                    }
                     self.commands = None;
                     self.stop_since = None;
                     self.force_sent = false;
@@ -485,9 +541,19 @@ mod tests {
     // Reuse the test executable as a native fixture on both platforms.
     // The normal test run does not sleep or spawn another process here.
     #[test]
+    #[cfg_attr(target_os = "windows", allow(clippy::zombie_processes))]
     fn fixture_child() {
         match std::env::var("BEAMFORGE_TEST_CHILD").as_deref() {
             Ok("1") => thread::sleep(Duration::from_secs(30)),
+            #[cfg(target_os = "windows")]
+            Ok("descendant") => {
+                let _child = fixture("1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+            }
             Ok("graceful") => {
                 use std::io::BufRead;
                 for line in io::stdin().lock().lines() {
@@ -669,6 +735,21 @@ mod tests {
     #[test]
     fn leader_exit_with_inherited_pipes_blocks_restart_until_group_stops() {
         check_remaining_group("sleep 30 & exit 0");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_job_retains_descendants_without_inherited_pipes() {
+        let mut server = Supervisor::default();
+        server.start(fixture("descendant")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !server.descendants_reported && Instant::now() < deadline {
+            server.poll();
+            thread::sleep(Duration::from_millis(20));
+        }
+        let retained = server.descendants_reported && server.can_start().is_err();
+        force_cleanup(&mut server);
+        assert!(retained && wait_idle(&mut server, Duration::from_secs(5)));
     }
 
     #[cfg(target_os = "linux")]
