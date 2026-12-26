@@ -45,9 +45,12 @@ pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
     let source = work.join("ServerConfig.toml");
     check_path(&source, false)?;
     let (edit, data) = config::load_server_config_toml(&source)?;
+    config::validate_auth_key(&data.auth_key)?;
     let (bytes, folder) = edit.launch_settings()?;
     let resources = work.join(folder);
     let client = resources.join("Client");
+    #[cfg(target_os = "linux")]
+    platform::files::check_trusted_directory_tree(&client)?;
     check_path(&resources, true)?;
     check_path(&client, true)?;
     if client.canonicalize().map_err(|e| e.to_string())?
@@ -85,6 +88,93 @@ pub(crate) fn prepare(bin: &Path, target: &Path) -> Result<Launch, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[test]
+    fn mutable_server_or_wrapper_is_refused_before_staging_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("Resources/Client");
+        fs::create_dir_all(&client).unwrap();
+        fs::write(root.path().join("ServerConfig.toml"), "[General]\n").unwrap();
+        for name in ["server", "server.sh"] {
+            let launcher = root.path().join(name);
+            fs::write(&launcher, b"fixture").unwrap();
+            for mode in [0o775, 0o757, 0o4755, 0o2755] {
+                fs::set_permissions(&launcher, fs::Permissions::from_mode(mode)).unwrap();
+                assert!(prepare(&launcher, &client).is_err());
+            }
+            fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(prepare(&launcher, &client).is_ok());
+        }
+    }
+
+    #[test]
+    fn writable_parent_above_private_server_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let shared = root.path().join("shared");
+        let server = shared.join("server");
+        let client = server.join("Resources/Client");
+        fs::create_dir_all(&client).unwrap();
+        let wrapper = server.join("server.sh");
+        fs::write(&wrapper, b"fixture").unwrap();
+        fs::write(server.join("ServerConfig.toml"), "[General]\n").unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(prepare(&wrapper, &client).is_err());
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(prepare(&wrapper, &client).is_ok());
+    }
+
+    #[test]
+    fn resource_folder_checks_ancestors_for_relative_and_external_absolute_paths() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("server");
+        let external = tmp.path().join("data");
+        fs::create_dir_all(&work).unwrap();
+        let launcher = work.join("run.sh");
+        fs::write(&launcher, b"").unwrap();
+        let config = work.join("ServerConfig.toml");
+
+        for (parent, folder) in [
+            (work.join("nested"), "nested/resources".into()),
+            (external.clone(), external.join("resources")),
+        ] {
+            let client = parent.join("resources/Client");
+            fs::create_dir_all(&client).unwrap();
+            fs::write(
+                &config,
+                format!("[General]\nResourceFolder = '{}'\n", folder.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(prepare(&launcher, &client).is_ok());
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(prepare(&launcher, &client).is_err());
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        // A safe-looking final directory does not make intermediate symlinks safe.
+        symlink(&external, work.join("alias")).unwrap();
+        fs::write(&config, "[General]\nResourceFolder='alias/resources'\n").unwrap();
+        assert!(prepare(&launcher, &external.join("resources/Client")).is_err());
+    }
+
+    #[test]
+    fn multiline_auth_key_is_refused_at_launch_without_echoing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let client = root.path().join("Resources/Client");
+        fs::create_dir_all(&client).unwrap();
+        let launcher = root.path().join("server.sh");
+        fs::write(&launcher, b"fixture").unwrap();
+        fs::write(
+            root.path().join("ServerConfig.toml"),
+            "[General]\nAuthKey = \"fixture-only\\nsecond\"\n",
+        )
+        .unwrap();
+        let error = prepare(&launcher, &client).err().expect("invalid AuthKey");
+        assert!(error.contains("AuthKey"));
+        assert!(!error.contains("fixture-only"));
+    }
+
     #[test]
     fn launch_isolates_rewrites_and_checks_real_resource_root() {
         let root = tempfile::tempdir().unwrap();

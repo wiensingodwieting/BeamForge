@@ -4,7 +4,7 @@ use crate::{
     filesystem,
     mods::{
         self,
-        catalog::{self, Catalog, Index},
+        catalog::{self, Catalog, Index, Overlaps},
         format_size, ModMeta,
     },
     platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem,
@@ -42,6 +42,7 @@ pub(crate) fn matches_filter(
     query: &str,
     cat: &str,
     sub: &str,
+    library_overlap: bool,
 ) -> bool {
     (cat == "All" || m.category == cat)
         && (query.is_empty()
@@ -51,6 +52,7 @@ pub(crate) fn matches_filter(
         && match sub {
             "active" => selected.contains(&m.filename),
             "inactive" => !selected.contains(&m.filename),
+            "overlaps" => library_overlap,
             _ => true,
         }
 }
@@ -85,6 +87,31 @@ fn missing_archives(selected: &HashSet<String>, catalog: &[ModMeta]) -> Vec<Stri
         .collect();
     missing.sort();
     missing
+}
+
+// Preserve the draft when switching profile or closing the application. A
+// profile is a selection set, so formatting, ordering and duplicates do not
+// constitute a change. This comparison is only needed on a destructive UI action.
+fn selection_changed(selected: &HashSet<String>, snapshot: Option<&[u8]>) -> bool {
+    match snapshot {
+        None => !selected.is_empty(),
+        Some(bytes) => serde_json::from_slice::<HashSet<String>>(bytes)
+            .map_or(true, |saved| saved != *selected),
+    }
+}
+
+const MAX_EAGER_MOD_MAPS: usize = 32;
+
+fn load_map_thumb(map_count: usize, path: &str, selected: &str) -> bool {
+    map_count <= MAX_EAGER_MOD_MAPS || path == selected
+}
+
+fn mod_map_preview(item: &ModMeta) -> slint::Image {
+    if item.preview_file.is_empty() {
+        slint::Image::default()
+    } else {
+        slint::Image::load_from_path(Path::new(&item.preview_file)).unwrap_or_default()
+    }
 }
 
 const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
@@ -163,7 +190,7 @@ const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
 ];
 
 type ConflictJob = (Arc<Index>, HashSet<String>);
-type ConflictResult = HashMap<String, String>;
+type ConflictResult = Overlaps;
 
 pub(crate) struct AppState {
     pub(crate) config: Config,
@@ -182,7 +209,7 @@ pub(crate) struct AppState {
     pub(crate) current_preset: String,
     pub(crate) search_query: String,
     pub(crate) category_filter: String,
-    pub(crate) sub_filter: String, // "all", "active", "inactive"
+    pub(crate) sub_filter: String, // "all", "active", "inactive", "overlaps"
     pub(crate) show_settings: bool,
     pub(crate) show_new_profile_input: bool,
     pub(crate) server: server::Supervisor,
@@ -191,7 +218,8 @@ pub(crate) struct AppState {
     pub(crate) show_server_config: bool,
     pub(crate) server_config_edit: Option<config::ServerConfigEdit>,
     image_cache: HashMap<String, Option<slint::Image>>,
-    active_conflicts: HashMap<String, String>,
+    active_conflicts: Overlaps,
+    library_conflicts: Overlaps,
     catalog_worker: worker::Latest<PathBuf, Catalog>,
     conflict_worker: worker::Latest<ConflictJob, ConflictResult>,
     index: Arc<Index>,
@@ -243,6 +271,7 @@ impl AppState {
             server_config_edit: None,
             image_cache: HashMap::new(),
             active_conflicts: HashMap::new(),
+            library_conflicts: HashMap::new(),
             catalog_worker: worker::Latest::new(|path: PathBuf, cancel| {
                 catalog::scan(&path, cancel)
             }),
@@ -279,7 +308,15 @@ impl AppState {
         }
     }
 
-    pub(crate) fn get_map_items(&self) -> Vec<MapItem> {
+    pub(crate) fn map_preview(&self, path: &str) -> slint::Image {
+        self.all_mods
+            .iter()
+            .find(|m| m.category == "Maps" && m.map_path == path)
+            .map(mod_map_preview)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn get_map_items(&self, selected: &str) -> Vec<MapItem> {
         let preview_dir = self.map_previews.as_deref();
 
         let mut items = Vec::new();
@@ -305,17 +342,23 @@ impl AppState {
             added_paths.insert((*path).to_string());
         }
 
-        // 2. Mod maps
+        // Always keep every map selectable. Avoid decoding thousands of large
+        // thumbnails at once; the detail pane can load one on hover or click.
+        let map_count = self
+            .all_mods
+            .iter()
+            .filter(|m| m.category == "Maps")
+            .count();
         for m in &self.all_mods {
             if m.category == "Maps" {
                 let map_path = m.map_path.clone();
                 if map_path.is_empty() || added_paths.contains(&map_path) {
                     continue;
                 }
-                let img = if m.preview_file.is_empty() {
-                    slint::Image::default()
+                let img = if load_map_thumb(map_count, &map_path, selected) {
+                    mod_map_preview(m)
                 } else {
-                    slint::Image::load_from_path(Path::new(&m.preview_file)).unwrap_or_default()
+                    slint::Image::default()
                 };
 
                 items.push(MapItem {
@@ -352,6 +395,7 @@ impl AppState {
         self.all_mods.clear();
         self.image_cache.clear();
         self.active_conflicts.clear();
+        self.library_conflicts.clear();
         self.index = Arc::new(Index::new());
         self.catalog_ready = false;
         self.conflicts_ready = false;
@@ -383,6 +427,7 @@ impl AppState {
                     println!("Found {} valid mods in storage", catalog.mods.len());
                     self.all_mods = catalog.mods;
                     self.index = catalog.index;
+                    self.library_conflicts = catalog.library_overlaps;
                     self.recalculate_conflicts();
                     self.start_previews();
                 }
@@ -398,8 +443,10 @@ impl AppState {
                 Ok(conflicts) => {
                     self.active_conflicts = conflicts;
                     self.conflicts_ready = true;
-                    self.conflict_status =
-                        format!("{} mods with overlaps", self.active_conflicts.len());
+                    self.conflict_status = format!(
+                        "{} selected mods with overlaps",
+                        self.active_conflicts.len()
+                    );
                 }
                 Err(e) => {
                     self.conflicts_ready = false;
@@ -499,12 +546,14 @@ impl AppState {
         }
     }
 
-    pub(crate) fn poll_previews(&mut self) -> bool {
+    // (visible library status/row changed, a selectable map's thumbnail changed).
+    pub(crate) fn poll_previews(&mut self) -> (bool, bool) {
         if self.preview_pending && self.preview_worker.as_ref().is_none_or(|w| w.is_finished()) {
             self.start_previews();
-            return true;
+            return (true, false);
         }
         let mut changed = false;
+        let mut map_changed = false;
         let mut done = false;
         if let Some(rx) = &self.preview_rx {
             for _ in 0..16 {
@@ -516,9 +565,12 @@ impl AppState {
                         } else if let Some(m) =
                             self.all_mods.iter_mut().find(|m| m.filename == name)
                         {
-                            m.preview_file = path;
-                            self.image_cache.remove(&name);
-                            changed = true;
+                            if m.preview_file != path {
+                                map_changed |= m.category == "Maps" && !m.map_path.is_empty();
+                                m.preview_file = path;
+                                self.image_cache.remove(&name);
+                                changed = true;
+                            }
                         }
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -532,7 +584,7 @@ impl AppState {
         if done {
             self.preview_rx = None;
         }
-        changed
+        (changed, map_changed)
     }
 
     pub(crate) fn scan_presets(&mut self) {
@@ -571,7 +623,7 @@ impl AppState {
         self.active_conflicts.clear();
         self.conflicts_ready = false;
         if self.catalog_ready {
-            self.conflict_status = "Checking overlaps…".into();
+            self.conflict_status = "Checking selected overlaps…".into();
             self.conflict_worker
                 .request((self.index.clone(), self.active_mods.clone()));
         }
@@ -604,11 +656,16 @@ impl AppState {
                 Ok(())
             }
             Err(e) => {
+                // The old draft is still displayed. Keep its original bytes for
+                // dirty-state comparison; profile_load_failed forbids writes.
                 self.profile_load_failed = true;
-                self.profile_snapshot = None;
                 Err(e)
             }
         }
+    }
+
+    pub(crate) fn has_unsaved_selection(&self) -> bool {
+        selection_changed(&self.active_mods, self.profile_snapshot.as_deref())
     }
 
     pub(crate) fn save_preset_by_name(&mut self, name: &str) -> Result<(), String> {
@@ -737,11 +794,26 @@ impl AppState {
         self.sync_mods_ui(ui);
     }
 
+    pub(crate) fn matches_current_filter(&self, item: &ModMeta, query: &str, cat: &str) -> bool {
+        matches_filter(
+            item,
+            &self.active_mods,
+            query,
+            cat,
+            &self.sub_filter,
+            self.library_conflicts.contains_key(&item.filename),
+        )
+    }
+
     pub(crate) fn sync_mods_ui(&mut self, ui: &AppWindow) {
+        if self.sub_filter == "overlaps" && !self.catalog_ready {
+            // No valid library result after refresh/failure. Do not leave
+            // a stale overlap-only filter that looks like an empty result.
+            self.sub_filter = "all".into();
+            ui.set_sub_filter("all".into());
+        }
         let query = self.search_query.to_lowercase();
         let cat = &self.category_filter;
-        let sub = &self.sub_filter;
-
         let total = self.all_mods.len();
         let active = self
             .all_mods
@@ -767,14 +839,17 @@ impl AppState {
         ui.set_inactive_count(inactive as i32);
         ui.set_total_size_str(format_size(total_active_bytes).into());
 
-        // Feature 3: Active mod conflicts
+        // The library-wide warning is a persistent result of the catalog
+        // scan; the selected warning is reset and recomputed for every draft.
         ui.set_conflict_count(self.active_conflicts.len() as i32);
+        ui.set_library_conflict_count(self.library_conflicts.len() as i32);
+        ui.set_library_conflicts_ready(self.catalog_ready);
 
         const PAGE_SIZE: usize = 64;
         let visible: Vec<_> = self
             .all_mods
             .iter()
-            .filter(|m| matches_filter(m, &self.active_mods, &query, cat, sub))
+            .filter(|m| self.matches_current_filter(m, &query, cat))
             .collect();
         let (page_index, page_count, range) = page_bounds(visible.len(), self.page, PAGE_SIZE);
         self.page = page_index;
@@ -784,21 +859,6 @@ impl AppState {
             .retain(|name, _| page.iter().any(|m| &m.filename == name));
         ui.set_has_previous_page(self.page > 0);
         ui.set_has_next_page(self.page + 1 < self.page_count);
-        if !self.catalog_ready {
-            ui.set_show_delete_modal(false);
-            ui.set_mod_to_delete("".into());
-            if self.show_server_config {
-                // During a scan all_mods is empty, so only stock maps can be offered.
-                let items = self.get_map_items();
-                let preview = items
-                    .iter()
-                    .find(|item| item.path == ui.get_cfg_map())
-                    .map(|item| item.preview.clone())
-                    .unwrap_or_default();
-                ui.set_map_items(ModelRc::new(VecModel::from(items)));
-                ui.set_preview_map_img(preview);
-            }
-        }
         ui.set_page_label(format!("Page {} / {}", self.page + 1, self.page_count).into());
         ui.set_catalog_status(
             format!(
@@ -819,6 +879,8 @@ impl AppState {
                     } else {
                         (false, String::new())
                     };
+
+                let library_desc = self.library_conflicts.get(&m.filename);
 
                 let (has_preview, img) = match self.image_cache.get(&m.filename) {
                     Some(Some(img)) => (true, img.clone()),
@@ -852,6 +914,11 @@ impl AppState {
                     preview: img,
                     has_conflict,
                     conflict_desc: conflict_desc.into(),
+                    has_library_conflict: library_desc.is_some(),
+                    library_conflict_desc: library_desc
+                        .map(String::as_str)
+                        .unwrap_or_default()
+                        .into(),
                 }
             })
             .collect();
@@ -887,6 +954,26 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_comparison_uses_exact_sets_and_initial_empty_state() {
+        let selected = HashSet::from(["a.zip".into(), "b.zip".into()]);
+        assert!(!selection_changed(&HashSet::new(), None));
+        assert!(selection_changed(&selected, None));
+        assert!(!selection_changed(
+            &selected,
+            Some(br#"[ "b.zip", "a.zip", "a.zip" ]"#)
+        ));
+        assert!(selection_changed(&selected, Some(br#"["A.zip","b.zip"]"#)));
+        assert!(selection_changed(&HashSet::new(), Some(br#"["a.zip"]"#)));
+    }
+
+    #[test]
+    fn large_map_models_only_load_the_selected_mod_thumbnail() {
+        assert!(load_map_thumb(MAX_EAGER_MOD_MAPS, "/map-a", ""));
+        assert!(!load_map_thumb(MAX_EAGER_MOD_MAPS + 1, "/map-a", "/map-b"));
+        assert!(load_map_thumb(MAX_EAGER_MOD_MAPS + 1, "/map-b", "/map-b"));
+    }
+
     #[test]
     fn only_selected_valid_profile_can_be_edited() {
         assert_eq!(
@@ -950,6 +1037,29 @@ mod tests {
         assert!(inspected_on_page(&page, "").is_none());
     }
     #[test]
+    fn overlaps_filter_can_show_inactive_archives_and_respects_other_filters() {
+        let item = ModMeta {
+            filename: "inactive.zip".into(),
+            title: "Toyota".into(),
+            category: "Cars".into(),
+            ..Default::default()
+        };
+        let selected = HashSet::new();
+        assert!(matches_filter(
+            &item, &selected, "toyota", "Cars", "overlaps", true
+        ));
+        assert!(!matches_filter(
+            &item, &selected, "toyota", "Cars", "overlaps", false
+        ));
+        assert!(!matches_filter(
+            &item, &selected, "nissan", "Cars", "overlaps", true
+        ));
+        assert!(!matches_filter(
+            &item, &selected, "toyota", "Maps", "overlaps", true
+        ));
+    }
+
+    #[test]
     fn bulk_and_display_filters_agree_on_selection_and_search() {
         let item = ModMeta {
             filename: "мод.zip".into(),
@@ -958,10 +1068,14 @@ mod tests {
             ..Default::default()
         };
         let selected = HashSet::from([item.filename.clone()]);
-        assert!(matches_filter(&item, &selected, "toyota", "Cars", "active"));
-        assert!(!matches_filter(
-            &item, &selected, "toyota", "Cars", "inactive"
+        assert!(matches_filter(
+            &item, &selected, "toyota", "Cars", "active", false
         ));
-        assert!(!matches_filter(&item, &selected, "toyota", "Maps", "all"));
+        assert!(!matches_filter(
+            &item, &selected, "toyota", "Cars", "inactive", false
+        ));
+        assert!(!matches_filter(
+            &item, &selected, "toyota", "Maps", "all", false
+        ));
     }
 }

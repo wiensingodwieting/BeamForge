@@ -16,7 +16,8 @@ not modify archives concurrently with scanning, deployment or verification.
 - The central directory must end at the selected footer. Duplicate raw names,
   ambiguous EOCD signatures in the metadata search region, inconsistent counts,
   encrypted entries, ZIP symlink entries and overlapping local entry ranges
-  are rejected. Trailing garbage, shifted-offset/self-extracting variants,
+  are rejected. Admission cross-checks each listed local header against its central
+  record and requires a supported reader (stored or deflate). Trailing garbage, shifted-offset/self-extracting variants,
   central digital signatures and ZIP64 extensible sectors are unsupported.
 - Admission reads only the footer and bounded directory, then gives the exact
   checked metadata snapshot to the pinned zip 9.5.1 constructor. The ZIP library
@@ -42,8 +43,7 @@ timeout --kill-after=3s 180s ./target/debug/beamforge --verify-archive /absolute
 ```
 
 `--check-archive` performs the same structural checks as catalog admission.
-`--verify-archive` additionally checks each listed local header against its
-central header and streams every listed resource to EOF, checking its CRC and
+`--verify-archive` additionally streams every listed resource to EOF, checking its CRC and
 actual decoded length. It permits up to 8 GiB per decoded entry and 32 GiB
 summed decoded bytes; it never extracts or writes payloads. Unsupported
 compression fails verification. CRC detects corruption, not authenticity or

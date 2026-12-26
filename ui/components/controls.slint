@@ -44,10 +44,15 @@ export component ActionButton {
     in property <bool> action_enabled: true;
     callback clicked();
 
+    // Reserve the painted button's full height in parent layouts, especially
+    // a scrolling inspector with long conflict details.
+    height: 30px;
+    vertical-stretch: 0;
+
     Rectangle {
-        height: 30px;
-        background: root.is_primary ? (touch.has-hover ? #36579c : #2d4982) : (touch.has-hover ? #25272e : #1e2025);
-        border-width: root.is_primary ? 0px : 1px;
+        height: 100%;
+        background: !root.action_enabled ? #1a1d23 : root.is_primary ? (touch.has-hover ? #36579c : #2d4982) : (touch.has-hover ? #25272e : #1e2025);
+        border-width: root.is_primary && root.action_enabled ? 0px : 1px;
         border-color: #2b2d35;
         border-radius: 6px;
 
@@ -68,13 +73,13 @@ export component ActionButton {
                     source: root.icon;
                     width: 14px;
                     height: 14px;
-                    colorize: root.is_primary ? #ffffff : (touch.has-hover ? #ffffff : #9ca3af);
+                    colorize: !root.action_enabled ? #747d8d : root.is_primary ? #ffffff : (touch.has-hover ? #ffffff : #9ca3af);
                 }
             }
 
             Text {
                 text: root.text;
-                color: !root.action_enabled ? #6b7280 : (root.is_primary ? #ffffff : (touch.has-hover ? #f3f4f6 : #d1d5db));
+                color: !root.action_enabled ? #8992a1 : (root.is_primary ? #ffffff : (touch.has-hover ? #f3f4f6 : #d1d5db));
                 font-size: 12px;
                 font-weight: root.is_primary ? 600 : 500;
                 vertical-alignment: center;

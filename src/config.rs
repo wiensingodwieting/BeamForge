@@ -183,6 +183,15 @@ pub(crate) fn load_server_config_toml(
     ))
 }
 
+pub(crate) fn validate_auth_key(key: &str) -> Result<(), String> {
+    // stdout/stderr are line-oriented. A multi-line key cannot be reliably
+    // removed from an individual line; do not launch with one or persist it.
+    if key.chars().any(char::is_control) {
+        return Err("AuthKey must be a single line without control characters".into());
+    }
+    Ok(())
+}
+
 fn positive(value: &str, label: &str) -> Result<i64, String> {
     value
         .trim()
@@ -204,6 +213,7 @@ pub(crate) fn save_server_config_toml(
     edit: &ServerConfigEdit,
     data: &ServerConfigData,
 ) -> Result<(), String> {
+    validate_auth_key(&data.auth_key)?;
     let players = positive(&data.max_players, "MaxPlayers")?;
     let cars = positive(&data.max_cars, "MaxCars")?;
     let port = positive(&data.port, "Port")?;
@@ -268,6 +278,19 @@ pub(crate) fn save_server_config_toml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_auth_key_is_not_echoed_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ServerConfig.toml");
+        let (edit, mut data) = load_server_config_toml(&path).unwrap();
+        data.auth_key = "fixture-only\nsecond".into();
+        let error = save_server_config_toml(&edit, &data).unwrap_err();
+        assert!(!error.contains("fixture-only"));
+        assert!(!path.exists());
+        assert!(validate_auth_key("").is_ok());
+        assert!(validate_auth_key("test-key").is_ok());
+    }
+
     #[test]
     fn preserves_sections_comments_and_escaped_values() {
         let dir = tempfile::tempdir().unwrap();

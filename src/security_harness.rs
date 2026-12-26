@@ -52,7 +52,7 @@ pub fn seeds() -> Vec<Vec<u8>> {
         br#"["fixture.zip"]"#.to_vec(),
         b"[General]\nName = \"fixture\"\nAuthKey = \"BF_SYNTHETIC_NOT_A_SECRET\"\nPort = 30814\n"
             .to_vec(),
-        b"{}".to_vec(),
+        br#"{"fixture.zip":"@fixture"}"#.to_vec(),
     ]
 }
 
@@ -77,7 +77,11 @@ pub fn exercise(mode: u8, data: &[u8]) -> bool {
             let accepted = if mode == 0 {
                 crate::mods::archive::open(&path).is_ok()
             } else {
-                crate::mods::archive::verify_payloads(&path).is_ok()
+                let valid = crate::mods::archive::verify_payloads(&path).is_ok();
+                if valid {
+                    assert!(crate::mods::archive::open(&path).is_ok());
+                }
+                valid
             };
             (path, data.to_vec(), accepted)
         }
@@ -153,11 +157,37 @@ pub fn exercise(mode: u8, data: &[u8]) -> bool {
             let target = root.join("target");
             fs::create_dir(&storage).unwrap();
             fs::create_dir(&target).unwrap();
-            let path = write(&target, ".beamforge-managed.json", data);
-            let accepted = crate::filesystem::deployment::verify_applied(&storage, &target).is_ok();
-            assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
-            assert_eq!(fs::read_dir(&storage).unwrap().count(), 0);
-            (path, data.to_vec(), accepted)
+            #[cfg(target_os = "linux")]
+            {
+                let source = write(&storage, "fixture.zip", b"fixture");
+                let link = target.join("fixture.zip");
+                std::os::unix::fs::symlink(&source, &link).unwrap();
+                // A token represents the unpredictable absolute path in this TempDir.
+                let mut manifest = data.to_vec();
+                if let Ok(mut doc) =
+                    serde_json::from_slice::<std::collections::BTreeMap<String, String>>(data)
+                {
+                    if doc.get("fixture.zip").is_some_and(|v| v == "@fixture") {
+                        doc.insert("fixture.zip".into(), source.to_str().unwrap().into());
+                        manifest = serde_json::to_vec(&doc).unwrap();
+                    }
+                }
+                let path = write(&target, ".beamforge-managed.json", &manifest);
+                let accepted =
+                    crate::filesystem::deployment::verify_applied(&storage, &target).is_ok();
+                if accepted {
+                    let parsed: std::collections::BTreeMap<String, std::path::PathBuf> =
+                        serde_json::from_slice(&manifest).unwrap();
+                    assert_eq!(parsed.len(), 1);
+                    assert_eq!(parsed.get("fixture.zip"), Some(&source));
+                }
+                assert_eq!(fs::read_link(link).unwrap(), source);
+                assert_eq!(fs::read(source).unwrap(), b"fixture");
+                assert_eq!(fs::read_dir(&target).unwrap().count(), 2);
+                (path, manifest, accepted)
+            }
+            #[cfg(not(target_os = "linux"))]
+            return false;
         }
         _ => unreachable!(),
     };

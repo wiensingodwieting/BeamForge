@@ -362,7 +362,7 @@ fn spawn_reader(
     thread::Builder::new()
         .name("beamforge-log".into())
         .spawn(move || {
-            read_lines(reader, |mut line| {
+            read_lines(reader, !secret.is_empty(), |mut line| {
                 if line.contains("gracefully shutting down") {
                     exiting.store(true, Ordering::Release);
                 }
@@ -376,7 +376,7 @@ fn spawn_reader(
 
 // Bound memory even when a process emits a huge unterminated line. Keep
 // draining the pipe when the UI queue is full; never block on log delivery.
-fn read_lines(mut reader: impl Read, mut output: impl FnMut(String)) {
+fn read_lines(mut reader: impl Read, protect_truncated: bool, mut output: impl FnMut(String)) {
     let mut chunk = [0u8; 4096];
     let mut line = Vec::with_capacity(MAX_LINE_BYTES);
     let mut truncated = false;
@@ -386,7 +386,7 @@ fn read_lines(mut reader: impl Read, mut output: impl FnMut(String)) {
             Ok(n) => {
                 for &byte in &chunk[..n] {
                     if byte == b'\n' {
-                        output(display_line(&line, truncated));
+                        output(display_line(&line, truncated, protect_truncated));
                         line.clear();
                         truncated = false;
                     } else if line.len() < MAX_LINE_BYTES {
@@ -404,11 +404,16 @@ fn read_lines(mut reader: impl Read, mut output: impl FnMut(String)) {
         }
     }
     if !line.is_empty() || truncated {
-        output(display_line(&line, truncated));
+        output(display_line(&line, truncated, protect_truncated));
     }
 }
 
-fn display_line(bytes: &[u8], truncated: bool) -> String {
+fn display_line(bytes: &[u8], truncated: bool, protect_truncated: bool) -> String {
+    // If a secret is configured we cannot tell whether the retained prefix ends
+    // part-way through it. Do not expose any part of an oversized line.
+    if truncated && protect_truncated {
+        return "[redacted oversized server output]".into();
+    }
     let mut text = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes)).into_owned();
     if truncated {
         text.push_str(" [truncated]");
@@ -424,12 +429,30 @@ mod tests {
         let mut bytes = vec![b'a'; MAX_LINE_BYTES * 10];
         bytes.extend_from_slice(b"\nnext\r\n\xff");
         let mut lines = Vec::new();
-        read_lines(&bytes[..], |line| lines.push(line));
+        read_lines(&bytes[..], false, |line| lines.push(line));
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].len(), MAX_LINE_BYTES + " [truncated]".len());
         assert_eq!(lines[1], "next");
         assert_eq!(lines[2], "\u{fffd}");
     }
+    #[test]
+    fn configured_secret_is_not_partially_shown_in_an_oversized_line() {
+        let mut output = vec![b' '; MAX_LINE_BYTES - 4];
+        output.extend_from_slice(b"fixture-key\nordinary\n");
+        let (tx, rx) = mpsc::sync_channel(2);
+        let worker = spawn_reader(
+            io::Cursor::new(output),
+            tx,
+            Arc::new(AtomicUsize::new(0)),
+            "fixture-key".into(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        worker.join().unwrap();
+        let lines: Vec<_> = rx.into_iter().collect();
+        assert_eq!(lines, ["[redacted oversized server output]", "ordinary"]);
+    }
+
     #[test]
     fn persistent_read_error_terminates_reader() {
         struct Broken;
@@ -439,7 +462,7 @@ mod tests {
             }
         }
         let mut lines = Vec::new();
-        read_lines(Broken, |line| lines.push(line));
+        read_lines(Broken, false, |line| lines.push(line));
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("fixture error"));
     }
@@ -527,6 +550,69 @@ mod tests {
             |_| {},
         );
         assert_eq!(output.as_slice(), b"exit\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated network and a trusted absolute BF_TEST_SERVER executable"]
+    fn real_beammp_session() {
+        use std::{fs, path::PathBuf};
+        let server_path = PathBuf::from(std::env::var_os("BF_TEST_SERVER").unwrap());
+        assert!(server_path.is_absolute());
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        let client = work.join("custom/Client");
+        fs::create_dir_all(&client).unwrap();
+        let wrapper = work.join("run.sh");
+        fs::write(
+            &wrapper,
+            br#"exec "$TEST_BINARY" "$@"
+"#,
+        )
+        .unwrap();
+        let source = work.join("ServerConfig.toml");
+        let original=b"[General]\nResourceFolder='custom'\nPrivate=true\nAuthKey='00000000-0000-0000-0000-000000000000'\n";
+        fs::write(&source, original).unwrap();
+        let mut launch = crate::launch::prepare(&wrapper, &client).unwrap();
+        launch
+            .command
+            .env_clear()
+            .env("TEST_BINARY", server_path)
+            .env("HOME", work)
+            .env("TMPDIR", work)
+            .env("PATH", std::env::var_os("PATH").unwrap());
+        let mut server = Supervisor::default();
+        server.launch(launch).unwrap();
+        let result = (|| -> Result<bool, String> {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            let mut attached = false;
+            let mut requested = false;
+            let mut exited = false;
+            let mut complete = false;
+            while Instant::now() < deadline {
+                for line in server.poll() {
+                    if !requested && line.contains("ALL SYSTEMS STARTED") {
+                        server.send_command("lua".into())?;
+                        requested = true;
+                    }
+                    if line.contains("Attached to Lua") {
+                        attached = true;
+                        server.request_stop()?;
+                    }
+                    complete |= line.contains("Shutdown.");
+                    exited |= line.contains("exit status: 0");
+                }
+                if !server.is_busy() {
+                    break;
+                }
+                thread::sleep(WORKER_POLL);
+            }
+            Ok(attached && complete && exited && !server.is_busy())
+        })();
+        force_cleanup(&mut server);
+        assert!(result.unwrap());
+        assert!(client.join("mods.json").exists());
+        assert_eq!(fs::read(source).unwrap(), original);
     }
 
     #[cfg(target_os = "linux")]

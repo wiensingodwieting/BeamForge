@@ -29,7 +29,9 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
       - name: Checks
         run: |
+          bash scripts/test-launcher.sh
           cargo +1.95.0 fmt --all -- --check
           cargo +1.95.0 check --locked --all-targets
           cargo +1.95.0 test --locked
+          cargo +1.95.0 test --locked --features security-harness --test security_inputs
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings

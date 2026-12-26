@@ -71,7 +71,7 @@ component ModCard inherits Rectangle {
                 horizontal-stretch: 1;
                 vertical-alignment: center;
             }
-            if root.item.has_conflict: Text {
+            if root.item.has_library_conflict: Text {
                 text: "Overlap";
                 color: #f5ad82;
                 font-size: 11px;
@@ -150,8 +150,8 @@ component ModRow inherits Rectangle {
             overflow: elide;
         }
         Text {
-            text: root.item.has_conflict ? "Overlap" : (root.item.checked ? "Selected" : "—");
-            color: root.item.has_conflict ? #f5ad82 : #a8c9f9;
+            text: root.item.has_library_conflict ? "Overlap" : (root.item.checked ? "Selected" : "—");
+            color: root.item.has_library_conflict ? #f5ad82 : #a8c9f9;
             width: 58px;
             font-size: 11px;
             vertical-alignment: center;
@@ -240,6 +240,7 @@ export component ModInspector inherits Rectangle {
     in property <ModItem> item;
     in property <bool> ready;
     in property <bool> conflicts_ready;
+    in property <bool> library_conflicts_ready;
     in property <bool> can_delete;
     callback close_requested();
     callback toggle(string, bool);
@@ -310,7 +311,21 @@ export component ModInspector inherits Rectangle {
                 Rectangle { height: 1px; background: #343b45; }
                 Text { text: "Resource overlaps"; color: #e4eaf2; font-size: 14px; font-weight: 600; }
                 Text {
-                    text: !root.conflicts_ready ? "Analysis pending or unavailable." : (!root.item.checked ? "This archive is not in the selection. Select it to check overlaps." : (root.item.has_conflict ? root.item.conflict_desc : "No indexed overlaps in the current selection."));
+                    text: "Shared indexed paths indicate possible interactions, not proven incompatibility.";
+                    color: #aeb8c6;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Text { text: "Whole library"; color: #e4eaf2; font-size: 12px; font-weight: 600; }
+                Text {
+                    text: !root.library_conflicts_ready ? "Library analysis pending or unavailable." : (root.item.has_library_conflict ? root.item.library_conflict_desc : "No indexed overlaps with other library archives.");
+                    color: root.library_conflicts_ready && root.item.has_library_conflict ? #f5ad82 : #aeb8c6;
+                    font-size: 12px;
+                    wrap: char-wrap;
+                }
+                Text { text: "Current selection"; color: #e4eaf2; font-size: 12px; font-weight: 600; }
+                Text {
+                    text: !root.item.checked ? "This archive is not selected." : (!root.conflicts_ready ? "Selection analysis pending or unavailable." : (root.item.has_conflict ? root.item.conflict_desc : "No indexed overlaps in the current selection."));
                     color: root.conflicts_ready && root.item.has_conflict ? #f5ad82 : #aeb8c6;
                     font-size: 12px;
                     wrap: char-wrap;
@@ -322,6 +337,12 @@ export component ModInspector inherits Rectangle {
                     icon: @image-url("../icons/trash.svg");
                     action_enabled: root.can_delete;
                     clicked => { root.remove(root.item.name); }
+                }
+                if !root.can_delete: Text {
+                    text: "Deletion is locked because earlier deployments may still use this archive.";
+                    color: #aeb8c6;
+                    font-size: 11px;
+                    wrap: word-wrap;
                 }
             }
         }

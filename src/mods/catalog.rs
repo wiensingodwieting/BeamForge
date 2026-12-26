@@ -19,9 +19,11 @@ const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CATALOG_TEXT_BYTES: usize = 24 * 1024 * 1024;
 
 pub(crate) type Index = HashMap<String, Vec<String>>;
+pub(crate) type Overlaps = HashMap<String, String>;
 pub(crate) struct Catalog {
     pub(crate) mods: Vec<ModMeta>,
     pub(crate) index: Arc<Index>,
+    pub(crate) library_overlaps: Overlaps,
     pub(crate) rejected: usize,
 }
 
@@ -54,6 +56,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
     let mut catalog = Catalog {
         mods: Vec::new(),
         index: Arc::new(HashMap::new()),
+        library_overlaps: HashMap::new(),
         rejected: 0,
     };
     if storage.as_os_str().is_empty() {
@@ -163,6 +166,10 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
             .cmp(&b.filename.to_lowercase())
             .then_with(|| a.filename.cmp(&b.filename))
     });
+    // Analyze all admitted archives once per scan, independently of any
+    // draft/profile. This runs off the UI thread and shares the same bounded
+    // index as the selected-only analysis; profile edits do not repeat it.
+    catalog.library_overlaps = library_conflicts(&index, cancel)?;
     catalog.index = Arc::new(index);
     Ok(catalog)
 }
@@ -185,15 +192,41 @@ fn display_fragment(s: &str) -> String {
 
 const MAX_CONFLICT_EXAMPLES: usize = 6;
 
+fn library_conflicts(index: &Index, cancel: &AtomicBool) -> Result<Overlaps, String> {
+    summarize_overlaps(
+        index,
+        index.keys().map(String::as_str).collect(),
+        "library",
+        cancel,
+    )
+}
+
 pub(crate) fn conflicts(
     index: &Index,
     selected: &HashSet<String>,
     cancel: &AtomicBool,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<Overlaps, String> {
+    summarize_overlaps(
+        index,
+        selected.iter().map(String::as_str).collect(),
+        "selected",
+        cancel,
+    )
+}
+
+fn summarize_overlaps(
+    index: &Index,
+    mut names: Vec<&str>,
+    scope: &str,
+    cancel: &AtomicBool,
+) -> Result<Overlaps, String> {
     // Borrow indexed paths rather than copying their strings. Count distinct shared paths,
     // and store a bounded sample per affected mod, not a quadratic list of pairs.
+    cancelled(cancel)?;
+    if names.len() < 2 {
+        return Ok(HashMap::new());
+    }
     let mut owners: HashMap<&str, (&str, Option<&str>, usize)> = HashMap::new();
-    let mut names: Vec<_> = selected.iter().map(String::as_str).collect();
     names.sort_unstable();
     for name in &names {
         cancelled(cancel)?;
@@ -226,7 +259,7 @@ pub(crate) fn conflicts(
                                 first
                             };
                             let more = if n > 2 {
-                                format!(" (+{} other selected archives)", n - 2)
+                                format!(" (+{} other {scope} archives)", n - 2)
                             } else {
                                 String::new()
                             };
@@ -254,6 +287,7 @@ pub(crate) fn conflicts(
             }
         }
     }
+    cancelled(cancel)?;
     Ok(result)
 }
 
@@ -289,6 +323,86 @@ mod tests {
         assert_eq!(catalog.rejected, 1);
         assert_eq!(catalog.index["good.zip"], vec!["vehicles/demo/default.png"]);
     }
+    #[test]
+    fn complete_library_is_analyzed_independently_of_draft_selection() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        // Same resource bytes may legitimately be shared: the report is
+        // a path overlap, not proof that the archives are incompatible.
+        for (name, paths) in [
+            ("a.zip", vec!["vehicles/a/main.jbeam", "info.json"]),
+            ("b.zip", vec!["Vehicles/A/MAIN.JBEAM", "mod_info.json"]),
+            (
+                "c.zip",
+                vec![
+                    "vehicles/c/main.jbeam",
+                    "Vehicles/C/MAIN.JBEAM",
+                    "info.json",
+                ],
+            ),
+        ] {
+            let mut writer = zip::ZipWriter::new(fs::File::create(root.path().join(name)).unwrap());
+            for path in paths {
+                writer
+                    .start_file(
+                        path,
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(b"{}").unwrap();
+            }
+            drop(writer.finish().unwrap());
+        }
+        fs::write(root.path().join("bad.zip"), b"bad").unwrap();
+        let cancel = AtomicBool::new(false);
+        let catalog = scan(root.path(), &cancel).unwrap();
+        assert_eq!(catalog.mods.len(), 3);
+        assert_eq!(catalog.rejected, 1);
+        let library = &catalog.library_overlaps;
+        assert_eq!(library.len(), 2);
+        assert!(library["a.zip"].contains("vehicles/a/main.jbeam"));
+        assert!(library["a.zip"].contains("b.zip"));
+        assert!(library["b.zip"].contains("a.zip"));
+        assert!(!library.contains_key("c.zip"));
+
+        for selected in [
+            HashSet::new(),
+            HashSet::from(["a.zip".into(), "c.zip".into()]),
+        ] {
+            assert!(conflicts(&catalog.index, &selected, &cancel)
+                .unwrap()
+                .is_empty());
+            assert_eq!(catalog.library_overlaps.len(), 2);
+        }
+        let selected = HashSet::from(["a.zip".into(), "b.zip".into(), "missing.zip".into()]);
+        assert_eq!(
+            conflicts(&catalog.index, &selected, &cancel).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn many_owners_of_one_path_keep_one_example_per_archive() {
+        // 4096 owners of one resource would imply >8 million distinct pairs.
+        // We keep one bounded summary per archive instead.
+        let index = (0..MAX_MODS)
+            .map(|n| (format!("mod-{n:04}.zip"), vec!["art/shared.dds".into()]))
+            .collect();
+        let cancel = AtomicBool::new(false);
+        let library = library_conflicts(&index, &cancel).unwrap();
+        assert_eq!(library.len(), MAX_MODS);
+        let sample = &library["mod-0000.zip"];
+        assert!(sample.starts_with("1 shared"));
+        assert!(sample.contains("mod-0001.zip"));
+        assert!(sample.contains("(+4094 other library archives)"));
+        assert!(library.values().all(|report| report.len() < 512));
+
+        let cancelled = AtomicBool::new(true);
+        assert!(library_conflicts(&index, &cancelled).is_err());
+        assert!(conflicts(&index, &HashSet::new(), &cancelled).is_err());
+    }
+
     #[test]
     fn three_owners_all_report_conflicts_and_selection_is_respected() {
         let index = Index::from([

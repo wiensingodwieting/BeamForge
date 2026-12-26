@@ -179,6 +179,39 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), before);
     }
     #[test]
+    fn dimension_limit_applies_to_valid_png_and_jpeg_in_both_axes() {
+        use std::io::{Cursor, Write};
+        let dir = tempfile::tempdir().unwrap();
+        for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+            for (w, h) in [(4096, 1), (1, 4096), (4097, 1), (1, 4097)] {
+                let path = dir.path().join("test.zip");
+                let mut image = Cursor::new(Vec::new());
+                image::DynamicImage::new_rgb8(w, h)
+                    .write_to(&mut image, format)
+                    .unwrap();
+                let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+                let name = if format == image::ImageFormat::Png {
+                    "icon.png"
+                } else {
+                    "icon.jpg"
+                };
+                zip.start_file(
+                    name,
+                    zip::write::SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+                zip.write_all(image.get_ref()).unwrap();
+                drop(zip.finish().unwrap());
+                let base = dir.path().join(format!("{format:?}-{w}-{h}"));
+                let allowed = w.max(h) <= 4096;
+                assert_eq!(extract_zip_preview(&path, &base, None).is_some(), allowed);
+                assert_eq!(base.with_extension("png").exists(), allowed);
+            }
+        }
+    }
+
+    #[test]
     fn huge_declared_image_is_rejected_without_output() {
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("large.zip");

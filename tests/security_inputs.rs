@@ -22,6 +22,8 @@ fn valid_and_invalid_controls() {
     }
     assert!(!exercise(6, br#"["../outside.zip"]"#));
     assert!(!exercise(5, b"[]"));
+    assert!(!exercise(8, b"{}"));
+    assert!(!exercise(8, br#"{"fixture.zip":"elsewhere"}"#));
     assert!(!exercise(
         7,
         b"[General]\nAuthKey = \"BF_SYNTHETIC_NOT_A_SECRET\"\nPort = \"invalid\""

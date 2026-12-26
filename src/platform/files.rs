@@ -63,6 +63,35 @@ pub(crate) fn is_plain_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && !is_reparse(metadata)
 }
 
+/// Every directory used to reach a managed session resource must be trusted,
+/// not only the terminal directory. Inspect the actual path components without
+/// canonicalizing away an unsafe prefix, symlink, or detour through "..".
+/// Root-owned sticky ancestors such as /tmp are permitted; the next component
+/// still must belong to this account or root. This does not lock out same-UID writers.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_trusted_directory_tree(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return Err("Server directories must resolve from an absolute path".into());
+    }
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component.as_os_str());
+        let meta = fs::symlink_metadata(&current).map_err(|e| e.to_string())?;
+        let trusted_owner = meta.uid() == uid || meta.uid() == 0;
+        let sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        if !is_plain_dir(&meta) || !trusted_owner || (meta.mode() & 0o022 != 0 && !sticky_root) {
+            return Err(format!(
+                "Unsafe server directory: {}. Use trusted directories, without directory symlinks or group/other write access",
+                current.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Open an existing regular file without following a final symlink on Linux.
 /// Parent directories are not pinned; this is not a sandbox.
 pub(crate) fn open_plain_file(path: &Path) -> io::Result<fs::File> {

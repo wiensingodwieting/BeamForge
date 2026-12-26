@@ -55,6 +55,13 @@ pub(crate) fn open(path: &Path) -> Result<Archive, String> {
     {
         return Err("ZIP entries overlap or extend into the central directory".into());
     }
+    // Whole-archive validation also scans every gap, including sparse ZIP64 holes.
+    for i in 0..archive.len() {
+        let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
+        archive
+            .by_index_with_options(i, options)
+            .map_err(|e| format!("Entry {i}: {e}"))?;
+    }
     if files::FileStamp::at(path).map_err(|e| e.to_string())?
         != files::FileStamp::from_metadata(&opened).map_err(|e| e.to_string())?
     {
@@ -184,6 +191,15 @@ mod tests {
         fs::write(&path, &data).unwrap();
         assert!(open(&path).is_ok());
         assert!(verify_payloads(&path).is_err());
+    }
+    #[test]
+    fn rejects_disagreement_between_local_and_central_names() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("different.zip");
+        let mut bytes = fixtures::VALID_PREVIEW.to_vec();
+        bytes[30] = b'x';
+        fs::write(&path, bytes).unwrap();
+        assert!(open(&path).is_err());
     }
     #[test]
     fn invalid_zip_is_rejected() {

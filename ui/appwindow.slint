@@ -54,10 +54,12 @@ component CategoryTab {
 component SubFilterTab {
     in property <string> text;
     in property <bool> is_active: false;
+    in property <bool> action_enabled: true;
     callback clicked();
     height: 26px;
 
     touch := TouchArea {
+        enabled: root.action_enabled;
         clicked => { root.clicked(); }
 
         VerticalLayout {
@@ -67,7 +69,7 @@ component SubFilterTab {
 
             Text {
                 text: root.text;
-                color: root.is_active ? #ffffff : (touch.has-hover ? #f3f4f6 : #9ca3af);
+                color: !root.action_enabled ? #6b7280 : root.is_active ? #ffffff : (touch.has-hover ? #f3f4f6 : #9ca3af);
                 font-size: 13px;
                 font-weight: root.is_active ? 600 : 400;
                 horizontal-alignment: center;
@@ -86,6 +88,7 @@ component SubFilterTab {
 component PathField {
     in property <string> title;
     in property <string> path_val;
+    in property <bool> can_browse: true;
     callback pick();
     vertical-stretch: 0;
 
@@ -114,6 +117,7 @@ component PathField {
                 }
                 Button {
                     text: "Browse...";
+                    enabled: root.can_browse;
                     clicked => { root.pick(); }
                 }
             }
@@ -180,6 +184,44 @@ component SearchInput {
     }
 }
 
+// Shared presentation: beside the workspace or above the modal scrim.
+component StatusBanner inherits Rectangle {
+    in property <string> message;
+    in property <bool> is_error;
+    callback dismiss();
+    height: max(32px, banner_content.preferred-height);
+    background: root.is_error ? #7f1d1d : #1e2638;
+    border-width: 1px;
+    border-color: root.is_error ? #ef4444 : #3b82f6;
+    banner_content := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 8px;
+        spacing: 8px;
+        if root.is_error: VerticalLayout {
+            alignment: center;
+            Image { source: @image-url("icons/alert.svg"); width: 14px; height: 14px; colorize: #fca5a5; }
+        }
+        Text {
+            text: root.message;
+            color: #ffffff;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            max-height: 64px;
+            wrap: char-wrap;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            ActionButton {
+                text: "Dismiss";
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "BeamForge";
     icon: @image-url("icons/beamforge.svg");
@@ -210,11 +252,14 @@ export component AppWindow inherits Window {
     in-out property <string> status_text: "";
     in-out property <bool> status_is_error: false;
     in-out property <string> active_category: "All";
-    in-out property <string> sub_filter: "all"; // "all", "active", "inactive"
+    in-out property <string> sub_filter: "all"; // "all", "active", "inactive", "overlaps"
     in-out property <int> total_count: 0;
     in-out property <int> active_count: 0;
     in-out property <int> inactive_count: 0;
     in-out property <string> total_size_str: "0 B";
+    in property <bool> deployment_supported: true;
+    private property <bool> config_editable: root.deployment_supported && !root.server_running;
+    in property <bool> profile_load_failed: false;
     in-out property <bool> server_running: false;
     in-out property <int> server_stop_phase: 0;
     in-out property <bool> show_settings: false;
@@ -226,6 +271,7 @@ export component AppWindow inherits Window {
     in-out property <string> cfg_desc: "";
     in-out property <string> cfg_map: "";
     in-out property <image> preview_map_img;
+    in-out property <string> hover_map_path;
     in-out property <string> preview_map_title: "Select a Map";
     in-out property <string> preview_map_badge: "";
     in-out property <string> preview_map_path: "";
@@ -235,11 +281,19 @@ export component AppWindow inherits Window {
     in-out property <bool> cfg_private: true;
     in-out property <string> cfg_auth_key: "";
     in-out property <[MapItem]> map_items: [];
+    // Distinguish library-wide indexed overlaps from the draft selection.
     in-out property <int> conflict_count: 0;
-    in-out property <bool> show_delete_modal: false;
-    in-out property <string> mod_to_delete: "";
+    in property <int> library_conflict_count: 0;
+    in property <bool> library_conflicts_ready: false;
+    in property <string> confirm_title;
+    in property <string> confirm_message;
+    in property <string> confirm_label;
+
+    private property <bool> modal_open: root.show_settings || root.show_console || root.show_server_config || root.confirm_title != "";
 
     // Callbacks
+    callback status_changed();
+    callback resolve_confirmation(bool);
     callback select_preset(string);
     callback create_preset(string);
     callback save_preset_by_name(string);
@@ -259,9 +313,9 @@ export component AppWindow inherits Window {
     callback open_server_config();
     callback toggle_console();
     callback clear_console();
-    callback send_console_command(string);
+    callback send_console_command(string) -> bool;
     callback toggle_server_config();
-    callback select_map(string);
+    callback preview_map(string);
     callback save_server_config(string, string, string, string, string, string, bool, string);
     callback open_mod_file(string);
     callback request_delete_mod(string);
@@ -311,38 +365,10 @@ export component AppWindow inherits Window {
             }
         }
 
-        // Status banner
-        if root.status_text != "": Rectangle {
-            height: 30px;
-            background: root.status_is_error ? #7f1d1d : #1e2638;
-            border-width: 1px;
-            border-color: root.status_is_error ? #ef4444 : #3b82f6;
-
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                spacing: 8px;
-                alignment: center;
-
-                if root.status_is_error: VerticalLayout {
-                    alignment: center;
-                    Image {
-                        source: @image-url("icons/alert.svg");
-                        width: 14px;
-                        height: 14px;
-                        colorize: #fca5a5;
-                    }
-                }
-
-                Text {
-                    text: root.status_text;
-                    color: #ffffff;
-                    font-size: 12px;
-                    font-weight: 500;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-            }
+        if root.status_text != "" && !root.modal_open: StatusBanner {
+            message: root.status_text;
+            is_error: root.status_is_error;
+            dismiss => { root.status_text = ""; }
         }
 
         // Main workspace
@@ -357,6 +383,9 @@ export component AppWindow inherits Window {
             Rectangle {
                 // Keep layout constraints independent of the Window width.
                 width: 224px;
+                // A native widget's preferred/minimum size must not paint over
+                // the neighbouring mod library.
+                clip: true;
                 background: #18191d;
                 border-radius: 8px;
                 border-width: 1px;
@@ -406,23 +435,26 @@ export component AppWindow inherits Window {
                     if root.show_new_profile_input: HorizontalLayout {
                         spacing: 6px;
                         vertical-stretch: 0;
+                        // Reserve the Add button's slot and shrink the field:
+                        // LineEdit minima differ between native widget styles.
                         new_prof_input := LineEdit {
-                            placeholder-text: "New profile name...";
+                            placeholder-text: "Profile name";
                             font-size: 12px;
+                            min-width: 0px;
                             horizontal-stretch: 1;
                             accepted => {
                                 if (self.text != "") {
                                     root.create_preset(self.text);
-                                    self.text = "";
                                 }
                             }
                         }
                         Button {
                             text: "Add";
+                            horizontal-stretch: 0;
+                            enabled: new_prof_input.text != "";
                             clicked => {
                                 if (new_prof_input.text != "") {
                                     root.create_preset(new_prof_input.text);
-                                    new_prof_input.text = "";
                                 }
                             }
                         }
@@ -443,8 +475,9 @@ export component AppWindow inherits Window {
                     if root.presets.length > 0: ListView {
                         vertical-stretch: 1;
                         for p in root.presets: Rectangle {
-                            width: 100%;
+                            width: parent.width;
                             height: 34px;
+                            clip: true;
                             border-radius: 6px;
                             background: p.name == root.current_preset ? #2a3854 : (p_touch.has-hover ? #202229 : transparent);
 
@@ -466,6 +499,7 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                     horizontal-alignment: left;
                                     horizontal-stretch: 1;
+                                    min-width: 0px;
                                     overflow: elide;
                                 }
 
@@ -479,7 +513,7 @@ export component AppWindow inherits Window {
                                         background: save_touch.has-hover ? #ffffff20 : transparent;
 
                                         save_touch := TouchArea {
-                                            enabled: p.name == root.current_preset;
+                                            enabled: p.name == root.current_preset && !root.profile_load_failed;
                                             clicked => { root.save_preset_by_name(p.name); }
                                         }
 
@@ -504,7 +538,7 @@ export component AppWindow inherits Window {
                                         background: trash_touch.has-hover ? #ef444430 : transparent;
 
                                         trash_touch := TouchArea {
-                                            enabled: p.name == root.current_preset;
+                                            enabled: p.name == root.current_preset && !root.profile_load_failed;
                                             clicked => { root.delete_preset_by_name(p.name); }
                                         }
 
@@ -548,7 +582,9 @@ export component AppWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: root.server_running ? "Process active" : "Server stopped";
+                                        text: root.server_running ? "Process active" : "Managed: idle";
+                                        min-width: 0px;
+                                        overflow: elide;
                                         color: root.server_running ? #4ade80 : #9ca3af;
                                         font-size: 12px;
                                         font-weight: 600;
@@ -611,15 +647,15 @@ export component AppWindow inherits Window {
                                 Rectangle {
                                     height: 34px;
                                     border-radius: 6px;
-                                    background: root.server_running ? (start_touch.has-hover ? #b91c1c : #991b1b) : (start_touch.has-hover ? #2563eb : #1d4ed8);
+                                    background: !start_touch.enabled ? #272c35 : root.server_running ? (start_touch.has-hover ? #b91c1c : #991b1b) : (start_touch.has-hover ? #2563eb : #1d4ed8);
 
                                     start_touch := TouchArea {
-                                        enabled: root.server_running ? (root.server_stop_phase == 0 || root.server_stop_phase == 2) : root.catalog_ready;
+                                        enabled: root.server_running ? (root.server_stop_phase == 0 || root.server_stop_phase == 2) : root.catalog_ready && root.deployment_supported;
                                         clicked => { root.toggle_server(root.server_running ? (root.server_stop_phase == 2 ? 2 : 1) : 0); }
                                     }
 
                                     Text {
-                                        text: root.server_running ? (root.server_stop_phase == 0 ? "STOP SERVER" : (root.server_stop_phase == 1 ? "STOPPING..." : (root.server_stop_phase == 2 ? "FORCE STOP" : (root.server_stop_phase == 3 ? "FORCE SENT" : "PIPES ACTIVE")))) : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG");
+                                        text: root.server_running ? (root.server_stop_phase == 0 ? "STOP SERVER" : (root.server_stop_phase == 1 ? "STOPPING..." : (root.server_stop_phase == 2 ? "FORCE STOP" : (root.server_stop_phase == 3 ? "FORCE SENT" : "PIPES ACTIVE")))) : (!root.deployment_supported ? "START UNAVAILABLE" : (root.catalog_ready ? "START APPLIED" : "WAIT FOR CATALOG"));
                                         color: #ffffff;
                                         font-size: 11px;
                                         font-weight: 700;
@@ -685,12 +721,12 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         ActionButton {
-                            text: "Select all";
+                            text: "Select matches";
                             action_enabled: root.catalog_ready;
                             clicked => { root.select_all(); }
                         }
                         ActionButton {
-                            text: "Deselect all";
+                            text: "Deselect matches";
                             action_enabled: root.catalog_ready;
                             clicked => { root.deselect_all(); }
                         }
@@ -712,7 +748,7 @@ export component AppWindow inherits Window {
                         ActionButton {
                             text: "Apply mods";
                             is_primary: true;
-                            action_enabled: root.catalog_ready && root.conflicts_ready && !root.server_running && root.current_preset != "";
+                            action_enabled: root.deployment_supported && root.catalog_ready && root.conflicts_ready && !root.server_running && !root.profile_load_failed && root.current_preset != "" && root.missing_count == 0;
                             clicked => { root.apply_mods(); }
                         }
                     }
@@ -726,7 +762,7 @@ export component AppWindow inherits Window {
                         }
                         ActionButton {
                             text: "Remove missing";
-                            action_enabled: root.catalog_ready;
+                            action_enabled: root.catalog_ready && !root.profile_load_failed;
                             clicked => { root.remove_missing_mods(); }
                         }
                     }
@@ -748,8 +784,14 @@ export component AppWindow inherits Window {
                             is_active: root.sub_filter == "inactive";
                             clicked => { root.filter_sub("inactive"); }
                         }
-                        if root.conflict_count > 0: Text {
-                            text: root.conflict_count + " mods with overlaps";
+                        SubFilterTab {
+                            text: "Overlaps (" + (root.library_conflicts_ready ? root.library_conflict_count + "" : "…") + ")";
+                            action_enabled: root.library_conflicts_ready;
+                            is_active: root.sub_filter == "overlaps";
+                            clicked => { root.filter_sub("overlaps"); }
+                        }
+                        if root.conflicts_ready && root.conflict_count > 0: Text {
+                            text: root.conflict_count + " selected with overlaps";
                             color: #f5ad82;
                             font-size: 12px;
                             min-width: 0px;
@@ -766,7 +808,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             items: root.mods;
                             grid_view: root.grid_view;
-                            ready: root.catalog_ready;
+                            ready: root.catalog_ready && (root.sub_filter != "overlaps" || root.library_conflicts_ready);
                             inspected_name: root.inspector_open ? root.inspected_mod.name : "";
                             inspect(item) => {
                                 root.inspected_mod = item;
@@ -780,6 +822,7 @@ export component AppWindow inherits Window {
                             item: root.inspected_mod;
                             ready: root.catalog_ready;
                             conflicts_ready: root.conflicts_ready;
+                            library_conflicts_ready: root.library_conflicts_ready;
                             can_delete: false;
                             close_requested => { root.inspector_open = false; }
                             toggle(name, checked) => { root.toggle_mod(name, checked); }
@@ -860,18 +903,21 @@ export component AppWindow inherits Window {
                 // Path options
                 PathField {
                     title: "Storage (Archive of all .zip mods)";
+                    can_browse: !root.server_running;
                     path_val: root.storage_path;
                     pick => { root.pick_storage(); }
                 }
 
                 PathField {
                     title: "Server Target (Resources/Client)";
+                    can_browse: !root.server_running;
                     path_val: root.target_path;
                     pick => { root.pick_target(); }
                 }
 
                 PathField {
                     title: "Server Script / Executable (start-server.sh)";
+                    can_browse: !root.server_running;
                     path_val: root.server_bin_path;
                     pick => { root.pick_server_bin(); }
                 }
@@ -893,7 +939,7 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                         }
                         Text {
-                            text: "• Storage: Contains your entire collection of downloaded mod .zip files.\n• Target: Server's Resources/Client directory. Applying a profile creates symlinks instantly without duplicating files.";
+                            text: root.server_running ? "Stop the managed server before changing these paths." : (root.deployment_supported ? "Storage holds your mod ZIPs. Apply links the selected archives into the configured server target without duplicating them." : "Profiles and library browsing are available. Server deployment and managed start are not supported on this platform.");
                             color: #9ca3af;
                             font-size: 11px;
                             wrap: word-wrap;
@@ -1079,17 +1125,15 @@ export component AppWindow inherits Window {
                             enabled: root.server_running && root.server_stop_phase == 0;
                             horizontal-stretch: 1;
                             accepted => {
-                                root.send_console_command(self.text);
-                                self.text = "";
+                                if (root.send_console_command(self.text)) { self.text = ""; }
                             }
                         }
 
                         Button {
                             text: "Send";
-                            enabled: root.server_running && root.server_stop_phase == 0;
+                            enabled: root.server_running && root.server_stop_phase == 0 && cmd_input.text != "";
                             clicked => {
-                                root.send_console_command(cmd_input.text);
-                                cmd_input.text = "";
+                                if (root.send_console_command(cmd_input.text)) { cmd_input.text = ""; }
                             }
                         }
                     }
@@ -1104,9 +1148,8 @@ export component AppWindow inherits Window {
         height: 100%;
         background: #0000008c;
 
-        TouchArea {
-            clicked => { root.toggle_server_config(); }
-        }
+        // Only Cancel / Close may dismiss a form containing edits.
+        TouchArea {}
 
         Rectangle {
             width: min(880px, parent.width - 40px);
@@ -1122,8 +1165,10 @@ export component AppWindow inherits Window {
             TouchArea {} // Prevent backdrop click from dismissing when clicking inside
 
             VerticalLayout {
-                padding: 22px;
-                spacing: 14px;
+                // At the supported 560px window height the path and Save/Cancel
+                // must remain reachable; keep the original roomy desktop layout.
+                padding: root.height < 700px ? 12px : 22px;
+                spacing: root.height < 700px ? 6px : 14px;
 
                 // Header
                 HorizontalLayout {
@@ -1137,7 +1182,7 @@ export component AppWindow inherits Window {
                             font-weight: 700;
                         }
                         Text {
-                            text: "Configures ServerConfig.toml in the server directory";
+                            text: !root.deployment_supported ? "Read-only on this platform" : (root.server_running ? "Stop the managed server to save changes" : "Configures ServerConfig.toml in the server directory");
                             color: #6b7280;
                             font-size: 11px;
                         }
@@ -1173,13 +1218,13 @@ export component AppWindow inherits Window {
                         spacing: 4px;
                         horizontal-stretch: 3;
                         Text { text: "Server Name"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                        cfg_name_in := LineEdit { text: root.cfg_name; }
+                        cfg_name_in := LineEdit { read-only: !root.config_editable; text: root.cfg_name; }
                     }
                     VerticalLayout {
                         spacing: 4px;
                         horizontal-stretch: 1;
                         Text { text: "Port"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                        cfg_port_in := LineEdit { text: root.cfg_port; }
+                        cfg_port_in := LineEdit { read-only: !root.config_editable; text: root.cfg_port; }
                     }
                 }
 
@@ -1187,7 +1232,7 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 4px;
                     Text { text: "Description"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                    cfg_desc_in := LineEdit { text: root.cfg_desc; }
+                    cfg_desc_in := LineEdit { read-only: !root.config_editable; text: root.cfg_desc; }
                 }
 
                 // Row 3: Max Players, Max Cars, and AuthKey (proportional 1:1:2 split)
@@ -1197,19 +1242,19 @@ export component AppWindow inherits Window {
                         spacing: 4px;
                         horizontal-stretch: 1;
                         Text { text: "Max Players"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                        cfg_max_players_in := LineEdit { text: root.cfg_max_players; }
+                        cfg_max_players_in := LineEdit { read-only: !root.config_editable; text: root.cfg_max_players; }
                     }
                     VerticalLayout {
                         spacing: 4px;
                         horizontal-stretch: 1;
                         Text { text: "Max Cars / Player"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                        cfg_max_cars_in := LineEdit { text: root.cfg_max_cars; }
+                        cfg_max_cars_in := LineEdit { read-only: !root.config_editable; text: root.cfg_max_cars; }
                     }
                     VerticalLayout {
                         spacing: 4px;
                         horizontal-stretch: 2;
                         Text { text: "AuthKey"; color: #9ca3af; font-size: 12px; font-weight: 500; }
-                        cfg_auth_in := LineEdit { text: root.cfg_auth_key; input-type: password; }
+                        cfg_auth_in := LineEdit { read-only: !root.config_editable; text: root.cfg_auth_key; input-type: password; }
                     }
                 }
 
@@ -1219,7 +1264,7 @@ export component AppWindow inherits Window {
                     alignment: start;
                     cfg_priv_cb := CustomCheckbox {
                         checked: root.cfg_private;
-                        toggled => { root.cfg_private = !root.cfg_private; }
+                        toggled => { if (root.config_editable) { root.cfg_private = !root.cfg_private; } }
                     }
                     Text {
                         text: "Private Server";
@@ -1267,12 +1312,13 @@ export component AppWindow inherits Window {
                             border-color: #232733;
                             clip: true;
 
-                            ScrollView {
-                                VerticalLayout {
-                                    padding: 8px;
-                                    spacing: 6px;
-
-                                    for map in root.map_items: Rectangle {
+                            ListView {
+                                for map in root.map_items: Rectangle {
+                                    width: parent.width;
+                                    height: 64px;
+                                    Rectangle {
+                                        x: 8px; y: 3px;
+                                        width: max(1px, parent.width - 16px);
                                         height: 58px;
                                         border-radius: 6px;
                                         border-width: root.cfg_map == map.path ? 1.5px : 1px;
@@ -1282,19 +1328,16 @@ export component AppWindow inherits Window {
                                         m_touch := TouchArea {
                                             changed has-hover => {
                                                 if (self.has-hover) {
-                                                    root.preview_map_img = map.preview;
-                                                    root.preview_map_title = map.title;
-                                                    root.preview_map_badge = map.badge;
-                                                    root.preview_map_path = map.path;
+                                                    root.hover_map_path = map.path;
+                                                    root.preview_map(map.path);
+                                                } else if (root.hover_map_path == map.path) {
+                                                    root.hover_map_path = "";
+                                                    root.preview_map(root.cfg_map);
                                                 }
                                             }
                                             clicked => {
-                                                root.cfg_map = map.path;
-                                                root.select_map(map.path);
-                                                root.preview_map_img = map.preview;
-                                                root.preview_map_title = map.title;
-                                                root.preview_map_badge = map.badge;
-                                                root.preview_map_path = map.path;
+                                                if (root.config_editable) { root.cfg_map = map.path; }
+                                                root.preview_map(map.path);
                                             }
                                         }
 
@@ -1315,10 +1358,11 @@ export component AppWindow inherits Window {
                                                 clip: true;
 
                                                 Image {
-                                                    source: map.preview;
+                                                    source: map.preview.width > 0 ? map.preview : @image-url("icons/map.svg");
+                                                    colorize: map.preview.width > 0 ? transparent : #8793a4;
                                                     width: 100%;
                                                     height: 100%;
-                                                    image-fit: cover;
+                                                    image-fit: map.preview.width > 0 ? ImageFit.cover : ImageFit.contain;
                                                 }
                                             }
 
@@ -1413,7 +1457,7 @@ export component AppWindow inherits Window {
 
                                 // Large Widescreen Map Screenshot (270x152)
                                 Rectangle {
-                                    height: 152px;
+                                    height: min(152px, max(44px, root.height - 500px));
                                     border-radius: 6px;
                                     background: #0d0f13;
                                     border-width: 1px;
@@ -1488,9 +1532,10 @@ export component AppWindow inherits Window {
                             vertical-alignment: center;
                         }
                         cfg_map_in := LineEdit {
-                            text: root.cfg_map;
+                            text <=> root.cfg_map;
+                            read-only: !root.config_editable;
                             horizontal-stretch: 1;
-                            edited(val) => { root.cfg_map = val; }
+                            edited(val) => { root.preview_map(val); }
                         }
                     }
                 }
@@ -1509,6 +1554,7 @@ export component AppWindow inherits Window {
                     Button {
                         text: "Save Configuration";
                         primary: true;
+                        enabled: root.config_editable;
                         clicked => {
                             root.save_server_config(
                                 cfg_name_in.text,
@@ -1527,118 +1573,70 @@ export component AppWindow inherits Window {
         }
     }
 
-    // Delete Mod Confirmation Modal
-    if root.show_delete_modal: Rectangle {
-        width: 100%;
-        height: 100%;
+    // An in-window confirmation doesn't need a separate desktop dialog service.
+    if root.confirm_title != "": Rectangle {
+        width: 100%; height: 100%;
         background: #00000088;
-
-        TouchArea {
-            clicked => { root.show_delete_modal = false; }
+        TouchArea {} // Neither the backdrop nor a click underneath can confirm.
+        key_scope := FocusScope {
+            property <bool> choose_action: false;
+            init => { self.focus(); }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    root.resolve_confirmation(false);
+                } else if (event.text == Key.Tab || event.text == Key.Backtab || event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                    self.choose_action = !self.choose_action;
+                } else if (event.text == Key.Space || event.text == Key.Return) {
+                    root.resolve_confirmation(self.choose_action);
+                }
+                return accept;
+            }
         }
-
         Rectangle {
             width: min(440px, parent.width - 40px);
-            height: 180px;
+            height: max(160px, body.preferred-height);
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             background: #18191d;
             border-radius: 10px;
             border-width: 1px;
             border-color: #2e323e;
-            clip: true;
-
             TouchArea {}
-
-            VerticalLayout {
+            body := VerticalLayout {
                 padding: 20px;
                 spacing: 12px;
-
-                HorizontalLayout {
-                    spacing: 12px;
-
-                    Rectangle {
-                        width: 34px;
-                        height: 34px;
-                        border-radius: 6px;
-                        background: #ef444420;
-                        border-width: 1px;
-                        border-color: #ef444440;
-                        y: (parent.height - self.height) / 2;
-
-                        Image {
-                            source: @image-url("icons/trash.svg");
-                            width: 16px;
-                            height: 16px;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            colorize: #ef4444;
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 2px;
-                        horizontal-stretch: 1;
-
-                        Text {
-                            text: "Delete Mod from Storage?";
-                            color: #f9fafb;
-                            font-size: 15px;
-                            font-weight: 700;
-                        }
-
-                        Text {
-                            text: root.mod_to_delete;
-                            color: #ef4444;
-                            font-size: 12px;
-                            font-weight: 600;
-                            overflow: elide;
-                        }
-                    }
-                }
-
-                Text {
-                    text: "Archive deletion is disabled to protect earlier deployments.";
-                    color: #9ca3af;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-
+                Text { text: root.confirm_title; color: #f9fafb; font-size: 15px; font-weight: 700; }
+                Text { text: root.confirm_message; color: #c1c7d2; font-size: 12px; wrap: char-wrap; }
                 Rectangle { vertical-stretch: 1; }
-
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: end;
-
-                    Button {
+                    ActionButton {
                         text: "Cancel";
-                        clicked => { root.show_delete_modal = false; }
+                        accessible-role: button;
+                        accessible-label: self.text;
+                        accessible-action-default => { root.resolve_confirmation(false); }
+                        is_primary: !key_scope.choose_action;
+                        clicked => { root.resolve_confirmation(false); }
                     }
-
-                    Rectangle {
-                        width: 110px;
-                        height: 32px;
-                        border-radius: 6px;
-                        background: del_confirm_touch.has-hover ? #dc2626 : #b91c1c;
-
-                        del_confirm_touch := TouchArea {
-                            clicked => {
-                                root.show_delete_modal = false;
-                                root.confirm_delete_mod(root.mod_to_delete);
-                            }
-                        }
-
-                        Text {
-                            text: "Delete Mod";
-                            color: #ffffff;
-                            font-size: 12px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
+                    ActionButton {
+                        text: root.confirm_label;
+                        accessible-role: button;
+                        accessible-label: self.text;
+                        accessible-action-default => { root.resolve_confirmation(true); }
+                        is_primary: key_scope.choose_action;
+                        clicked => { root.resolve_confirmation(true); }
                     }
                 }
             }
         }
+    }
+
+    // Keep validation and process errors readable without closing the dialog.
+    if root.modal_open && root.status_text != "": StatusBanner {
+        x: 0px; y: 0px; width: root.width;
+        message: root.status_text;
+        is_error: root.status_is_error;
+        dismiss => { root.status_text = ""; }
     }
 }

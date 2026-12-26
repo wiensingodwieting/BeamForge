@@ -2,6 +2,7 @@
 default: test
 
 test:
+    bash scripts/test-launcher.sh
     cargo test --locked
 
 lint:

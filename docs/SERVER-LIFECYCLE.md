@@ -46,6 +46,11 @@ Save ServerConfig.toml first. Start reads General.ResourceFolder relative to
 the working directory unless absolute. It checks ownership and write permissions
 on the working directory, resource root, Client, config and existing mods.json.
 Use private user-owned directories without group or other write access.
+The resolved executable or shell script must be a regular file owned by you
+or root, not group/other-writable or set-ID. Its physical parent directories
+must also be trusted; root-owned sticky directories (such as /tmp) are allowed
+when the child path is privately owned. These checks are not a sandbox against
+a deliberately hostile wrapper or another process running as your own user.
 BeamMP receives a disposable 0600 copy via --config inside a private temporary
 directory. Runtime changes to this copy expire with the session. After a crash,
 protect leftover temporary directories like the original config. The launcher
@@ -57,8 +62,9 @@ Stop detaches from a Lua console entered via the command writer, sends exit,
 and retries once after two seconds in the absence of a shutdown message.
 It closes stdin to release the server's console reader. Only process exit and
 worker completion release the busy state. Output containing the configured
-AuthKey is suppressed before queuing. Keep secrets out of console commands
-and protect BeamMP's own logs separately.
+AuthKey is suppressed before queuing. AuthKey must be a single line;
+oversized console lines are suppressed when a nonempty AuthKey is configured.
+Keep secrets out of console commands and protect BeamMP's own logs separately.
 
 ## Validation before release
 

@@ -1,29 +1,141 @@
 //! Slint event wiring and application lifecycle.
 use crate::{
-    app::{matches_filter, sanitize_profile_name, AppState, PROFILES_DIR},
+    app::{sanitize_profile_name, AppState, PROFILES_DIR},
     config::{self, load_server_config_toml, save_server_config_toml},
-    filesystem, platform, profiles, AppWindow,
+    filesystem, platform, profiles, AppWindow, MapItem,
 };
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{cell::RefCell, fs, path::Path, rc::Rc};
 
 fn show_toast(ui_weak: &slint::Weak<AppWindow>, text: String, is_error: bool) {
-    if let Some(ui) = ui_weak.upgrade() {
-        ui.set_status_is_error(is_error);
-        ui.set_status_text(text.clone().into());
-    }
-    let weak = ui_weak.clone();
-    slint::Timer::single_shot(std::time::Duration::from_millis(3000), move || {
-        if let Some(ui) = weak.upgrade() {
-            if ui.get_status_text() == text.as_str() {
-                ui.set_status_text("".into());
-            }
+    let Some(ui) = ui_weak.upgrade() else { return };
+    ui.set_status_is_error(is_error);
+    ui.set_status_text(text.into());
+    // One restartable timer per window. Errors stay visible until dismissed.
+    ui.invoke_status_changed();
+}
+
+// Only replay the specific action the user confirmed. Its original handler
+// still checks the current process/profile state before doing any work.
+#[derive(Clone, PartialEq)]
+enum Intent {
+    Close,
+    Load(slint::SharedString),
+    Archive(slint::SharedString),
+    ForceStop,
+}
+#[derive(Default)]
+struct Confirmation {
+    pending: RefCell<Option<Intent>>,
+    approved: RefCell<Option<Intent>>,
+}
+impl Confirmation {
+    fn allows(&self, weak: &slint::Weak<AppWindow>, intent: Intent) -> bool {
+        if self.approved.borrow().as_ref() == Some(&intent) {
+            return true;
         }
-    });
+        if self.pending.borrow().is_some() {
+            return false;
+        }
+        let Some(ui) = weak.upgrade() else {
+            return false;
+        };
+        let (title, details, button) = match &intent {
+            Intent::Close => ("Unsaved mod selection", "Close without saving the current mod selection?".into(), "Discard and close"),
+            Intent::Load(name) => ("Unsaved mod selection", format!("Load profile '{name}' and discard the unsaved selection?"), "Discard and load"),
+            Intent::Archive(name) => ("Archive profile", format!("Archive '{name}'? Its saved file will be backed up. Unsaved selection changes will be discarded; deployed mods will not change."), "Archive"),
+            Intent::ForceStop => ("Force stop server", "Force stop the managed server now? Unsaved server state may be lost.".into(), "Force stop"),
+        };
+        self.pending.replace(Some(intent));
+        ui.set_confirm_message(details.into());
+        ui.set_confirm_label(button.into());
+        ui.set_confirm_title(title.into());
+        false
+    }
+}
+
+// All four fields refer to the same path, including unknown/manual paths.
+// The model retains only a bounded number of thumbnails; load at most the
+// currently inspected mod's image on demand. Never open a path typed in the UI.
+fn preview_for_path(
+    path: &str,
+    item: Option<MapItem>,
+    load_mod: impl FnOnce(&str) -> slint::Image,
+) -> MapItem {
+    if let Some(mut item) = item {
+        if item.badge.as_str() == "MOD" && item.preview.size().width == 0 {
+            item.preview = load_mod(path);
+        }
+        item
+    } else {
+        MapItem {
+            title: (if path.is_empty() {
+                "Select a map"
+            } else {
+                "Unknown map"
+            })
+            .into(),
+            path: path.into(),
+            ..Default::default()
+        }
+    }
+}
+
+fn present_map(ui: &AppWindow, state: &AppState, path: &str) {
+    let item = ui
+        .get_map_items()
+        .iter()
+        .find(|item| item.path.as_str() == path);
+    let preview = preview_for_path(path, item, |path| state.map_preview(path));
+    ui.set_preview_map_img(preview.preview);
+    ui.set_preview_map_title(preview.title);
+    ui.set_preview_map_badge(preview.badge);
+    ui.set_preview_map_path(preview.path);
+}
+
+fn refresh_maps(ui: &AppWindow, state: &AppState) {
+    let selected = ui.get_cfg_map();
+    let items = state.get_map_items(&selected);
+    let hover = ui.get_hover_map_path();
+    let show_hover = !hover.is_empty() && items.iter().any(|m| m.path == hover);
+    if !show_hover {
+        ui.set_hover_map_path("".into());
+    }
+    ui.set_map_items(ModelRc::new(VecModel::from(items)));
+    present_map(ui, state, if show_hover { &hover } else { &selected });
+}
+
+fn close_config(ui: &AppWindow) {
+    ui.set_show_server_config(false);
+    ui.set_cfg_auth_key("".into());
+    ui.set_hover_map_path("".into());
+    ui.set_map_items(ModelRc::default());
+    ui.set_preview_map_img(slint::Image::default());
 }
 
 pub(crate) fn run() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
+    ui.set_deployment_supported(cfg!(target_os = "linux"));
+    {
+        let timer = slint::Timer::default();
+        let weak = ui.as_weak();
+        ui.on_status_changed(move || {
+            timer.stop();
+            if weak.upgrade().is_some_and(|ui| !ui.get_status_is_error()) {
+                let weak = weak.clone();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_secs(3),
+                    move || {
+                        if let Some(ui) = weak.upgrade() {
+                            ui.set_status_text("".into());
+                        }
+                    },
+                );
+            }
+        });
+    }
+
     // Keep the owner alive for the application session.
     let map_previews = platform::files::preview_tempdir()
         .map_err(|e| eprintln!("Cannot create map preview directory: {e}"))
@@ -32,10 +144,34 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         map_previews.as_ref().map(|dir| dir.path().to_owned()),
     )));
 
+    let confirmation = Rc::new(Confirmation::default());
+    {
+        let confirmation = confirmation.clone();
+        let weak = ui.as_weak();
+        ui.on_resolve_confirmation(move |yes| {
+            let intent = confirmation.pending.take();
+            let Some(ui) = weak.upgrade() else { return };
+            ui.set_confirm_title("".into());
+            if let Some(intent) = intent.filter(|_| yes) {
+                confirmation.approved.replace(Some(intent.clone()));
+                match intent {
+                    Intent::Close => ui
+                        .window()
+                        .dispatch_event(slint::platform::WindowEvent::CloseRequested),
+                    Intent::Load(name) => ui.invoke_select_preset(name),
+                    Intent::Archive(name) => ui.invoke_delete_preset_by_name(name),
+                    Intent::ForceStop => ui.invoke_toggle_server(2),
+                }
+                confirmation.approved.take();
+            }
+        });
+    }
+
     // Require an explicit Stop before closing a managed server during normal UI use.
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let confirmation = confirmation.clone();
         ui.window().on_close_requested(move || {
             if state.borrow().is_server_running() {
                 show_toast(
@@ -43,6 +179,17 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     "Stop the managed server before closing BeamForge".into(),
                     true,
                 );
+                slint::CloseRequestResponse::KeepWindowShown
+            } else if state.borrow().show_server_config {
+                show_toast(
+                    &ui_weak,
+                    "Save or cancel server settings before closing BeamForge".into(),
+                    true,
+                );
+                slint::CloseRequestResponse::KeepWindowShown
+            } else if state.borrow().has_unsaved_selection()
+                && !confirmation.allows(&ui_weak, Intent::Close)
+            {
                 slint::CloseRequestResponse::KeepWindowShown
             } else {
                 slint::CloseRequestResponse::HideWindow
@@ -67,8 +214,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             std::time::Duration::from_millis(250),
             move || {
                 let mut st = state.borrow_mut();
+                let was_catalog_ready = st.catalog_ready;
                 let catalog_changed = st.poll_catalog();
-                let previews_changed = st.poll_previews();
+                let (previews_changed, map_previews_changed) = st.poll_previews();
                 let new_lines = st.server.poll();
                 let running = st.is_server_running();
                 let logs_updated = !new_lines.is_empty();
@@ -88,15 +236,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                         {
                             show_toast(&ui_weak, st.conflict_status.clone(), true);
                         }
-                        if st.show_server_config {
-                            let items = st.get_map_items();
-                            let image = items
-                                .iter()
-                                .find(|item| item.path == ui.get_cfg_map())
-                                .map(|item| item.preview.clone())
-                                .unwrap_or_default();
-                            ui.set_preview_map_img(image);
-                            ui.set_map_items(ModelRc::new(VecModel::from(items)));
+                        if st.show_server_config
+                            && (was_catalog_ready != st.catalog_ready || map_previews_changed)
+                        {
+                            refresh_maps(&ui, &st);
                         }
                     }
                     if ui.get_server_running() != running {
@@ -118,14 +261,27 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let confirmation = confirmation.clone();
         ui.on_select_preset(move |name| {
+            let dirty = state.borrow().has_unsaved_selection();
+            if dirty && !confirmation.allows(&ui_weak, Intent::Load(name.clone())) {
+                return;
+            }
             let mut st = state.borrow_mut();
             if let Err(e) = st.load_preset(&name) {
-                show_toast(&ui_weak, format!("Profile load error: {e}"), true);
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_profile_load_failed(true);
+                }
+                show_toast(
+                    &ui_weak,
+                    format!("Profile load error: {e}. Select a valid profile."),
+                    true,
+                );
                 return;
             }
             if let Some(ui) = ui_weak.upgrade() {
                 st.sync_ui(&ui);
+                ui.set_profile_load_failed(false);
                 ui.set_status_is_error(false);
                 ui.set_status_text("".into());
             }
@@ -161,17 +317,13 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let confirmation = confirmation.clone();
         ui.on_delete_preset_by_name(move |name| {
             if state.borrow().current_preset != name.as_str() {
                 show_toast(&ui_weak, "Select the profile before archiving".into(), true);
                 return;
             }
-            let answer = rfd::MessageDialog::new()
-                .set_title("Archive profile")
-                .set_description(format!("Archive profile '{}' ? The saved file will be backed up. Unsaved selection changes will be discarded; deployed mods will not change.", name))
-                .set_buttons(rfd::MessageButtons::YesNo)
-                .show();
-            if answer != rfd::MessageDialogResult::Yes {
+            if !confirmation.allows(&ui_weak, Intent::Archive(name.clone())) {
                 return;
             }
             let mut st = state.borrow_mut();
@@ -181,7 +333,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     if let Some(ui) = ui_weak.upgrade() {
                         st.sync_ui(&ui);
                     }
-                    show_toast(&ui_weak, "Profile archived; backup in profiles/.beamforge-profile-backup-*".into(), false);
+                    show_toast(
+                        &ui_weak,
+                        "Profile archived; backup in profiles/.beamforge-profile-backup-*".into(),
+                        false,
+                    );
                 }
                 Err(e) => show_toast(&ui_weak, format!("Archive profile failed: {e}"), true),
             }
@@ -225,6 +381,10 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             }
             st.scan_presets();
             if let Err(e) = st.load_preset(&clean_name) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_profile_load_failed(true);
+                    st.sync_ui(&ui);
+                }
                 show_toast(
                     &ui_weak,
                     format!("Profile created but cannot load it: {e}"),
@@ -337,7 +497,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let to_add: Vec<String> = st
                 .all_mods
                 .iter()
-                .filter(|m| matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter))
+                .filter(|m| st.matches_current_filter(m, &q, &cat))
                 .map(|m| m.filename.clone())
                 .collect();
 
@@ -366,7 +526,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let to_remove: Vec<String> = st
                 .all_mods
                 .iter()
-                .filter(|m| matches_filter(m, &st.active_mods, &q, &cat, &st.sub_filter))
+                .filter(|m| st.matches_current_filter(m, &q, &cat))
                 .map(|m| m.filename.clone())
                 .collect();
 
@@ -434,6 +594,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             st.scan_mods();
             if let Some(ui) = ui_weak.upgrade() {
+                if st.show_server_config {
+                    refresh_maps(&ui, &st);
+                }
                 st.sync_mods_ui(&ui);
                 show_toast(&ui_weak, "Storage scan requested".into(), false);
             }
@@ -480,7 +643,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        let confirmation = confirmation.clone();
         ui.on_toggle_server(move |action| {
+            if action == 2 && !confirmation.allows(&ui_weak, Intent::ForceStop) {
+                return;
+            }
             let mut st = state.borrow_mut();
             if action == 1 || action == 2 {
                 let (result, message) = if action == 2 {
@@ -585,15 +752,17 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             let cmd = cmd_str.trim().to_string();
             if cmd.is_empty() {
-                return;
+                return false;
             }
-            match st.server.send_command(cmd) {
-                Ok(()) => st.push_server_log("--- Command queued ---".into()),
-                Err(e) => show_toast(&ui_weak, e, true),
+            if let Err(e) = st.server.send_command(cmd) {
+                show_toast(&ui_weak, e, true);
+                return false;
             }
+            st.push_server_log("--- Command queued ---".into());
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_console_text(st.server_logs.join("\n").into());
             }
+            true
         });
     }
 
@@ -617,57 +786,38 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                     }
                 };
                 st.server_config_edit = Some(edit);
-                let map_items = st.get_map_items();
-
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_cfg_name(data.name.into());
                     ui.set_cfg_desc(data.description.into());
-                    ui.set_cfg_map(data.map.clone().into());
+                    ui.set_cfg_map(data.map.into());
                     ui.set_cfg_max_players(data.max_players.into());
                     ui.set_cfg_max_cars(data.max_cars.into());
                     ui.set_cfg_port(data.port.into());
                     ui.set_cfg_private(data.private);
                     ui.set_cfg_auth_key(data.auth_key.into());
 
-                    if let Some(m) = map_items.iter().find(|item| item.path == data.map) {
-                        ui.set_preview_map_img(m.preview.clone());
-                        ui.set_preview_map_title(m.title.clone());
-                        ui.set_preview_map_badge(m.badge.clone());
-                        ui.set_preview_map_path(m.path.clone());
-                    } else {
-                        ui.set_preview_map_img(slint::Image::default());
-                        ui.set_preview_map_title("Unknown map".into());
-                        ui.set_preview_map_badge("".into());
-                        ui.set_preview_map_path(data.map.into());
-                    }
-
-                    ui.set_map_items(ModelRc::new(VecModel::from(map_items)));
+                    refresh_maps(&ui, &st);
                     ui.set_show_server_config(true);
                 }
             } else {
                 st.server_config_edit = None;
                 if let Some(ui) = ui_weak.upgrade() {
-                    ui.set_cfg_auth_key("".into());
-                    ui.set_show_server_config(false);
+                    close_config(&ui);
                 }
             }
         });
     }
 
-    // Select map from suggestions
+    // Hover changes only the preview; the selected path is owned by the editor.
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
-        ui.on_select_map(move |map| {
+        ui.on_preview_map(move |path| {
             if let Some(ui) = ui_weak.upgrade() {
-                ui.set_cfg_map(map.clone());
-                let st = state.borrow();
-                let map_items = st.get_map_items();
-                if let Some(m) = map_items.iter().find(|item| item.path == map.as_str()) {
-                    ui.set_preview_map_img(m.preview.clone());
-                    ui.set_preview_map_title(m.title.clone());
-                    ui.set_preview_map_badge(m.badge.clone());
-                    ui.set_preview_map_path(m.path.clone());
+                // Replacing a virtualized model may itself notify hover observers.
+                // A refresh already owns the state and presents its final frame.
+                if let Ok(st) = state.try_borrow() {
+                    present_map(&ui, &st, &path);
                 }
             }
         });
@@ -708,8 +858,7 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
             match result {
                 Ok(_) => {
                     if let Some(ui) = ui_weak.upgrade() {
-                        ui.set_cfg_auth_key("".into());
-                        ui.set_show_server_config(false);
+                        close_config(&ui);
                     }
                     st.show_server_config = false;
                     st.server_config_edit = None;
@@ -858,6 +1007,9 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 }
                 st.scan_mods();
                 if let Some(ui) = ui_weak.upgrade() {
+                    if st.show_server_config {
+                        refresh_maps(&ui, &st);
+                    }
                     st.sync_ui(&ui);
                 }
             }
@@ -936,4 +1088,42 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
         eprintln!("Managed server shutdown failed: {e}");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_or_empty_map_paths_never_open_a_file_or_inherit_labels() {
+        for (path, title) in [
+            ("/levels/custom/info.json", "Unknown map"),
+            ("", "Select a map"),
+        ] {
+            let shown = preview_for_path(path, None, |_| panic!("attempted to load a manual path"));
+            assert_eq!(shown.path.as_str(), path);
+            assert_eq!(shown.title.as_str(), title);
+            assert!(shown.badge.is_empty());
+            assert_eq!(shown.preview.size().width, 0);
+        }
+    }
+
+    #[test]
+    fn missing_mod_thumbnail_loads_only_the_preview_being_displayed() {
+        let path = "/levels/local_map/info.json";
+        let item = MapItem {
+            title: "Fixture".into(),
+            path: path.into(),
+            badge: "MOD".into(),
+            ..Default::default()
+        };
+        let loaded = preview_for_path(path, Some(item), |actual| {
+            assert_eq!(actual, path);
+            slint::Image::from_rgb8(slint::SharedPixelBuffer::new(2, 1))
+        });
+        assert_eq!(loaded.preview.size().width, 2);
+        assert_eq!(loaded.title.as_str(), "Fixture");
+        let reused = preview_for_path(path, Some(loaded), |_| panic!("decoded twice"));
+        assert_eq!(reused.preview.size().width, 2);
+    }
 }

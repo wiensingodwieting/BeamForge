@@ -19,12 +19,17 @@ provided by the existing validated archive preview pipeline; missing previews
 use a plain category glyph. Existing stock map selector assets remain untouched.
 No fake images or new stock-game extraction, external fonts, or remote assets.
 
-An overlap is not necessarily an incompatibility. The inspector shows the
-number of shared indexed resource paths in the current selection and up to six
-examples; each names a representative other archive, with a count of any
-additional owners. This intentionally does not materialize all pairs. Long
-example strings are abbreviated. Pending analysis is shown as pending, not as
-proof of no conflicts.
+An overlap is not necessarily an incompatibility. The catalog now checks
+all indexed archives for shared resource paths after scanning, even when none
+are selected. The Overlaps tab filters to affected archives; its count and the
+library-wide warnings do not depend on the draft. The selected set has its own
+overlap count and inspector details, recalculated when selection changes.
+The inspector shows bounded examples (up to six per scope); each names a
+representative other archive, with a count of additional owners. No quadratic
+pair list is materialized. Resource paths are compared case-insensitively;
+root metadata/preview files and text documentation are excluded by the existing
+index rules. Identical/shared resources or intentional patches may be harmless.
+Pending or unavailable analysis is not proof that there are no conflicts.
 
 Grid is the default when no saved preference is available. On Linux the last
 Grid/List mode is saved on normal exit in the optional private preview cache.
@@ -35,8 +40,17 @@ checkbox over the upper-right corner of the original preview, independently of
 opening the inspector. The toolbar keeps the bulk operations and selection count
 on one row. A stopped status refers to BeamForge's own process, not proof that
 there is no other server running.
-File reveal and deletion are accessible in the inspector; delete goes through
-the existing confirmation and backend checks. No new file mutation path.
+File reveal is available in the inspector. Archive deletion is disabled in
+both the interface and backend to protect previous deployments. Profile
+archiving, discarding unsaved selection on profile switch or application close,
+and force-stopping a managed server use an in-app confirmation. Cancel is the
+initial keyboard choice. Configuration errors remain visible until dismissed;
+save or cancel an open server settings draft before closing the window.
+
+The map list uses virtualized rows. Large catalogs keep all valid maps
+selectable while loading only the selected mod thumbnail; the detail panel
+loads the current map preview on demand. Unrelated archive preview updates
+do not rebuild the map selector.
 
 Remaining work: native GUI interaction tests, visual/HiDPI review on both
 platforms, keyboard accessibility review, native Windows cache, complete

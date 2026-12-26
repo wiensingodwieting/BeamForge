@@ -112,18 +112,14 @@ pub(crate) fn parse_mod_zip(
                     if let Ok(name) = file.name() {
                         if name.starts_with("levels/") {
                             is_level = true;
-                            if map_path.is_empty() {
-                                if name.ends_with("/info.json") && name.matches('/').count() == 2 {
-                                    map_path = format!("/{}", name);
-                                } else {
-                                    let parts: Vec<&str> = name.split('/').collect();
-                                    if parts.len() >= 2
-                                        && !parts[1].is_empty()
-                                        && parts[1] != "info.json"
-                                    {
-                                        map_path = format!("/levels/{}/info.json", parts[1]);
-                                    }
-                                }
+                            // A texture/patch or a README under levels/ is not
+                            // a selectable map. Only advertise a real level
+                            // descriptor, regardless of archive entry order.
+                            if map_path.is_empty()
+                                && name.ends_with("/info.json")
+                                && name.matches('/').count() == 2
+                            {
+                                map_path = format!("/{name}");
                             }
                         }
                         if name.starts_with("vehicles/") {
@@ -238,6 +234,37 @@ pub(crate) fn parse_mod_zip(
 #[cfg(test)]
 mod mod_name_tests {
     use super::{clean_mod_name, display_field};
+
+    #[test]
+    fn map_picker_uses_only_a_descriptor_present_in_the_archive() {
+        use std::io::Write;
+        let root = tempfile::tempdir().unwrap();
+        for (entries, expected) in [
+            (
+                vec!["levels/readme.txt", "levels/track/info.json"],
+                "/levels/track/info.json",
+            ),
+            (vec!["levels/common/texture.png"], ""),
+        ] {
+            let path = root.path().join("map.zip");
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for name in entries {
+                writer
+                    .start_file(
+                        name,
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(b"{}").unwrap();
+            }
+            drop(writer.finish().unwrap());
+            let mut archive = super::archive::open(&path).unwrap();
+            let item = super::parse_mod_zip(&path, 0, 0, &mut archive).unwrap();
+            assert_eq!(item.map_path, expected);
+            assert_eq!(item.category, "Maps");
+        }
+    }
 
     #[test]
     fn displayed_metadata_is_bounded_and_control_characters_replaced() {

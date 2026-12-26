@@ -40,7 +40,6 @@ require() { command -v "$1" >/dev/null || { echo "Missing $1; not installed or r
 require python3
 require timeout
 if [[ $mode == smoke ]]; then
-    run cargo fmt --all
     run cargo fmt --all -- --check
     run cargo fmt --manifest-path fuzz/Cargo.toml -- --check
     run git diff --check
@@ -98,7 +97,7 @@ else
             run cargo mutants --version
             # Keep all intentionally broken source in the disposable copy.
             # Scope to important validation/snapshot functions, not the entire GUI.
-            filter='safe_entry_name|validate_component|validate_name|check_snapshot'
+            filter='safe_entry_name|validate_component|validate_name|check_snapshot|zip_budget.rs:.*snapshot|verify_applied|stop_phase'
             if [[ $mode == mutants-list ]]; then
                 run cargo mutants --list --re "$filter"
             else

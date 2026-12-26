@@ -1,25 +1,30 @@
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Command;
 
 pub(super) fn server_command(bin: &Path) -> Result<Command, String> {
+    // platform::server_command has already resolved the selected path. Check
+    // the file we will actually execute or give to Bash, not just its folder.
+    let meta = fs::symlink_metadata(bin).map_err(|e| e.to_string())?;
+    // SAFETY: geteuid takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || (meta.uid() != uid && meta.uid() != 0)
+        || meta.mode() & (0o022 | 0o6000) != 0
+    {
+        return Err("Server executable or script must be a regular file owned by you or root, without group/other write or set-ID permissions".into());
+    }
+    super::files::check_trusted_directory_tree(bin.parent().ok_or("Missing server directory")?)?;
     if bin.extension().and_then(|s| s.to_str()) == Some("sh") {
         // Legacy wrappers must exec the server, not daemonize it.
         let mut cmd = Command::new("bash");
         cmd.arg(bin);
         Ok(cmd)
+    } else if meta.mode() & 0o111 == 0 {
+        Err("Server file has no executable permission".into())
     } else {
-        if fs::metadata(bin)
-            .map_err(|e| e.to_string())?
-            .permissions()
-            .mode()
-            & 0o111
-            == 0
-        {
-            return Err("Server file has no executable permission".into());
-        }
         Ok(Command::new(bin))
     }
 }
