@@ -43,10 +43,9 @@ demand (up to 1 GiB per ZIP); no payload hashing is performed merely to list
 candidates. A different byte stream may still contain the same packed mod.
 The comparison does not identify an original or delete an archive.
 
-Grid is the default when no saved preference is available. On Linux the last
-Grid/List mode is saved on normal exit in the optional private preview cache.
-Deleting the cache resets this preference. Windows still defaults to Grid until
-its persistent storage is implemented. The inspector closes when filtering/paging
+Grid is the default when no saved preference is available. On Linux and Windows
+the last Grid/List mode is saved on normal exit in the optional private preview
+cache. Deleting the cache resets this preference. The inspector closes when filtering/paging
 removes its archive and does not persist between launches. Cards put the selection
 checkbox over the upper-right corner of the original preview, independently of
 opening the inspector. The toolbar keeps the bulk operations and selection count
@@ -62,9 +61,13 @@ save or cancel an open server settings draft before closing the window.
 The map list uses virtualized rows. Large catalogs keep all valid maps
 selectable while loading only the selected mod thumbnail; the detail panel
 loads the current map preview on demand. Unrelated archive preview updates
-do not rebuild the map selector.
+do not rebuild the map selector. The preview worker prioritizes the current
+filtered page as it changes. Preview-only updates replace individual rows in
+the existing page model; they do not reset the entire grid or list. Session
+images use bounded raw RGBA files for smaller libraries and compact PNG files
+when the worst-case raw size would exceed the session budget.
 
 Remaining work: native GUI interaction tests, visual/HiDPI review on both
-platforms, keyboard accessibility review, native Windows cache, complete
+platforms, keyboard accessibility review, complete
 on-demand conflict browser, stock vehicle/map discovery if desired, decomposition
 of the remaining modal dialogs. Windows native GUI and real server validation remain required.

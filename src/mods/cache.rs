@@ -1,18 +1,30 @@
 //! Optional display-only cache. Never used for archive validation or deployment.
 //! Raw RGBA thumbnails are length-checked; the selected source image is compared
 //! byte-for-byte, so a hash collision can only cause a miss/eviction.
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod persistent {
     use crate::platform::files;
     use image::{DynamicImage, RgbaImage};
     use std::{
         collections::hash_map::DefaultHasher,
-        fs::{self, OpenOptions},
+        fs,
         hash::{Hash, Hasher},
         io::{self, Read, Write},
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-        path::{Component, Path, PathBuf},
+        path::{Path, PathBuf},
     };
+
+    #[cfg(target_os = "linux")]
+    use std::{
+        fs::OpenOptions,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+        path::Component,
+    };
+
+    #[cfg(target_os = "linux")]
+    type CacheOwner = u32;
+    #[cfg(target_os = "windows")]
+    #[derive(Clone, Copy)]
+    struct CacheOwner;
 
     const MAGIC: &[u8; 8] = b"BFPRV001";
     const HEADER: usize = 20;
@@ -26,9 +38,10 @@ mod linux {
     #[derive(Clone)]
     pub(crate) struct PreviewCache {
         root: PathBuf,
-        owner: u32,
+        owner: CacheOwner,
     }
 
+    #[cfg(target_os = "linux")]
     fn cache_base() -> Option<PathBuf> {
         std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
@@ -44,7 +57,8 @@ mod linux {
     // Refuse symlinked/reparse ancestors and directories writable by another
     // account. A root-owned sticky directory (e.g. /tmp) is allowed. Do not
     // chmod existing directories or replace unexpected entries.
-    fn safe_tree(path: &Path, owner: u32) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    fn safe_tree(path: &Path, owner: CacheOwner) -> io::Result<()> {
         if !path.is_absolute()
             || path
                 .components()
@@ -98,6 +112,37 @@ mod linux {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    fn safe_tree(path: &Path, _owner: CacheOwner) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Missing cache directory"))?;
+        files::check_trusted_directory_tree(parent).map_err(io::Error::other)?;
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match files::create_private_dir(path) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(_) => (),
+            Err(e) => return Err(e),
+        }
+        files::check_private_temp_directory(path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner_of(session_dir: &Path) -> io::Result<CacheOwner> {
+        Ok(fs::symlink_metadata(session_dir)?.uid())
+    }
+
+    #[cfg(target_os = "windows")]
+    fn owner_of(session_dir: &Path) -> io::Result<CacheOwner> {
+        files::check_private_temp_directory(session_dir)?;
+        Ok(CacheOwner)
+    }
+
     fn pixel_len(width: u32, height: u32) -> Option<usize> {
         if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
             return None;
@@ -141,13 +186,16 @@ mod linux {
 
     impl PreviewCache {
         // session_dir is the private TempDir already created for this process.
-        pub(crate) fn open(session_dir: &Path) -> Option<Self> {
-            let owner = fs::symlink_metadata(session_dir).ok()?.uid();
+        pub(crate) fn open(session_dir: &Path, _data_dir: &Path) -> Option<Self> {
+            let owner = owner_of(session_dir).ok()?;
+            #[cfg(target_os = "linux")]
             let root = cache_base()?.join("beamforge").join("previews-v1");
+            #[cfg(target_os = "windows")]
+            let root = _data_dir.join("previews-v1");
             Self::at(root, owner).ok()
         }
 
-        fn at(root: PathBuf, owner: u32) -> io::Result<Self> {
+        fn at(root: PathBuf, owner: CacheOwner) -> io::Result<Self> {
             safe_tree(&root, owner)?;
             Ok(Self { root, owner })
         }
@@ -157,22 +205,24 @@ mod linux {
             // directory tree before each open, without following leaf links.
             safe_tree(&self.root, self.owner)?;
             let path = self.root.join(name);
-            let mut file = match OpenOptions::new()
+            #[cfg(target_os = "linux")]
+            let open = OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(path)
-            {
+                .open(&path);
+            #[cfg(target_os = "windows")]
+            let open = files::open_plain_file(&path);
+            let mut file = match open {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             };
             let meta = file.metadata()?;
-            if !files::is_plain_file(&meta)
-                || meta.uid() != self.owner
-                || meta.nlink() != 1
-                || meta.mode() & 0o077 != 0
-                || meta.len() > limit as u64
-            {
+            #[cfg(target_os = "linux")]
+            let private = meta.uid() == self.owner && meta.nlink() == 1 && meta.mode() & 0o077 == 0;
+            #[cfg(target_os = "windows")]
+            let private = files::check_private_file(&path).is_ok();
+            if !files::is_plain_file(&meta) || !private || meta.len() > limit as u64 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "unsafe cache entry",
@@ -316,11 +366,12 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[cfg(target_os = "linux")]
         use std::os::unix::fs::symlink;
 
         fn fixture() -> (tempfile::TempDir, PreviewCache) {
             let session = files::preview_tempdir().unwrap();
-            let owner = fs::metadata(session.path()).unwrap().uid();
+            let owner = owner_of(session.path()).unwrap();
             let cache = PreviewCache::at(session.path().join("cache"), owner).unwrap();
             (session, cache)
         }
@@ -402,6 +453,60 @@ mod linux {
         }
 
         #[test]
+        #[ignore = "synthetic performance benchmark"]
+        fn benchmark_cached_preview_delivery() {
+            use crate::mods::{
+                archive::fixtures, extract_session_preview, extract_zip_preview,
+                read_session_preview,
+            };
+            use std::time::{Duration, Instant};
+            let (dir, cache) = fixture();
+            let source = dir.path().join("mod.zip");
+            fs::write(&source, fixtures::VALID_PREVIEW).unwrap();
+            let (warm, hit) =
+                extract_zip_preview(&source, &dir.path().join("warm"), Some(&cache)).unwrap();
+            assert!(!hit);
+            fs::remove_file(warm).unwrap();
+            let mut png_times = Vec::new();
+            let mut raw_times = Vec::new();
+            for round in 0..3 {
+                for raw in [round % 2 == 1, round % 2 == 0] {
+                    let mut elapsed = Duration::ZERO;
+                    for index in 0..188 {
+                        let base = dir.path().join(format!("bench-{round}-{raw}-{index}"));
+                        let start = Instant::now();
+                        let path = if raw {
+                            let (path, hit, _) =
+                                extract_session_preview(&source, &base, Some(&cache), true)
+                                    .unwrap();
+                            assert!(hit);
+                            let size = read_session_preview(&path).unwrap().size();
+                            assert_eq!((size.width, size.height), (640, 360));
+                            path
+                        } else {
+                            let (path, hit) =
+                                extract_zip_preview(&source, &base, Some(&cache)).unwrap();
+                            assert!(hit);
+                            let size = slint::Image::load_from_path(&path).unwrap().size();
+                            assert_eq!((size.width, size.height), (640, 360));
+                            path
+                        };
+                        elapsed += start.elapsed();
+                        fs::remove_file(path).unwrap();
+                    }
+                    if raw {
+                        raw_times.push(elapsed);
+                    } else {
+                        png_times.push(elapsed);
+                    }
+                }
+            }
+            png_times.sort_unstable();
+            raw_times.sort_unstable();
+            eprintln!("188 synthetic cache-hit deliveries of the same 640×360 fixture; median PNG pipeline {:?}, raw RGBA pipeline {:?}", png_times[1], raw_times[1]);
+        }
+
+        #[test]
         fn malformed_and_oversized_cache_is_a_miss() {
             let (_dir, cache) = fixture();
             let path = cache.root.join(slot(b"source"));
@@ -424,6 +529,7 @@ mod linux {
             assert!(cache.lookup(&vec![0; MAX_SOURCE + 1]).is_none());
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn cache_never_follows_symlinks_or_hardlinks() {
             let (dir, cache) = fixture();
@@ -451,6 +557,53 @@ mod linux {
             assert!(!cache.root.join("sub").exists());
         }
 
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn cache_refuses_hardlinked_entries_and_junctions() {
+            let (dir, cache) = fixture();
+            let outside = dir.path().join("outside");
+            files::create_private_file(&outside)
+                .unwrap()
+                .write_all(b"keep")
+                .unwrap();
+            let path = cache.root.join(slot(b"source"));
+            fs::hard_link(&outside, &path).unwrap();
+            cache.store(b"source", &DynamicImage::new_rgba8(2, 2));
+            assert!(cache.lookup(b"source").is_none());
+            assert_eq!(fs::read(outside).unwrap(), b"keep");
+
+            let alias = dir.path().join("alias");
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink /J alias cache"])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            assert!(PreviewCache::at(alias.join("sub"), cache.owner).is_err());
+            assert!(!cache.root.join("sub").exists());
+            fs::remove_dir(alias).unwrap();
+        }
+
+        #[cfg(target_os = "windows")]
+        #[test]
+        fn cache_refuses_entries_writable_by_others() {
+            let (_dir, cache) = fixture();
+            let source = b"source";
+            let image = DynamicImage::new_rgba8(2, 2);
+            cache.store(source, &image);
+            let path = cache.root.join(slot(source));
+            let before = fs::read(&path).unwrap();
+            let result = std::process::Command::new("icacls.exe")
+                .arg(&path)
+                .args(["/grant", "*S-1-1-0:(W)"])
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "ACL fixture failed: {result:?}");
+            assert!(cache.lookup(source).is_none());
+            cache.store(source, &image);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+
         #[test]
         fn pending_slot_and_view_preference_are_safe() {
             let (_dir, cache) = fixture();
@@ -471,17 +624,18 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::PreviewCache;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use persistent::PreviewCache;
 
-// Native Windows ACL/reparse-point protection and tests are a separate task.
-// The existing private session previews remain usable without a disk cache.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 #[derive(Clone)]
 pub(crate) struct PreviewCache;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 impl PreviewCache {
-    pub(crate) fn open(_session_dir: &std::path::Path) -> Option<Self> {
+    pub(crate) fn open(
+        _session_dir: &std::path::Path,
+        _data_dir: &std::path::Path,
+    ) -> Option<Self> {
         None
     }
     pub(crate) fn lookup(&self, _source: &[u8]) -> Option<image::DynamicImage> {

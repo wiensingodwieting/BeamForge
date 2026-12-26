@@ -33,6 +33,18 @@ not modify archives concurrently with scanning, deployment or verification.
   titles and authors at most 256 Unicode scalars). Existing resource index and
   preview limits still apply. This is not a bound on every allocation in Slint.
 
+Refresh can reuse previously inspected catalog records within the same running
+process when the storage path and full file identity/change stamp still match.
+Reuse is limited to supported local filesystems: Linux ext-family volumes
+with subsecond change timestamps, XFS, Btrfs, tmpfs and F2FS; Windows fixed
+local NTFS/ReFS volumes. Unknown, remote, or coarse timestamp filesystems
+fall back to a full scan. The stamp detects ordinary edits, not malicious
+concurrent writers. Changed or new ZIPs undergo structural inspection, and
+removed or rejected archives disappear. Resource budgets still apply and overlap/duplicate summaries
+are recomputed. A fresh process always scans ZIP structures; no persisted
+index can supply authoritative validation or resource paths. Apply and Start
+reopen and validate selected archives independently.
+
 ## Separate read-only diagnostic commands
 
 From a repository with the binary freshly built, e.g. inside `nix-shell`:

@@ -34,4 +34,5 @@ jobs:
           cargo +1.95.0 check --locked --all-targets
           cargo +1.95.0 test --locked
           cargo +1.95.0 test --locked --features security-harness --test security_inputs
+          cargo +1.95.0 test --locked --bin beamforge gui::performance_smoke::library_refresh_renders_previews_and_retains_page_model -- --ignored
           cargo +1.95.0 clippy --locked --all-targets -- -D warnings

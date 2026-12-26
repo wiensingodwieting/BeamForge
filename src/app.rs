@@ -4,18 +4,19 @@ use crate::{
     filesystem,
     mods::{
         self,
-        catalog::{self, Catalog, Index, Overlaps},
+        catalog::{self, Catalog, Index, Overlaps, Snapshot},
         duplicates::{self, Candidates, CompareJob},
         format_size, ModMeta,
     },
     platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem,
 };
-use slint::{ModelRc, VecModel};
+use slint::{Model, ModelRc, VecModel};
 use std::{
-    collections::{HashMap, HashSet},
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 fn verify_archive_items(storage: &Path, items: &[ModMeta]) -> Result<(), String> {
@@ -72,6 +73,23 @@ pub(crate) fn matches_filter(
         }
 }
 
+fn next_preview_job<T>(
+    priority: &Mutex<VecDeque<String>>,
+    order: &mut VecDeque<String>,
+    jobs: &mut HashMap<String, T>,
+) -> Option<(String, T)> {
+    loop {
+        let name = priority
+            .lock()
+            .ok()
+            .and_then(|mut queue| queue.pop_front())
+            .or_else(|| order.pop_front())?;
+        if let Some(job) = jobs.remove(&name) {
+            return Some((name, job));
+        }
+    }
+}
+
 const CONFIG_FILE: &str = "config.json";
 const PROFILES_DIR: &str = "profiles";
 
@@ -124,14 +142,6 @@ const MAX_EAGER_MOD_MAPS: usize = 32;
 
 fn load_map_thumb(map_count: usize, path: &str, selected: &str) -> bool {
     map_count <= MAX_EAGER_MOD_MAPS || path == selected
-}
-
-fn mod_map_preview(item: &ModMeta) -> slint::Image {
-    if item.preview_file.is_empty() {
-        slint::Image::default()
-    } else {
-        slint::Image::load_from_path(Path::new(&item.preview_file)).unwrap_or_default()
-    }
 }
 
 const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
@@ -223,6 +233,8 @@ pub(crate) struct AppState {
     preview_rx: Option<std::sync::mpsc::Receiver<(String, String)>>,
     preview_worker: Option<std::thread::JoinHandle<()>>,
     preview_pending: bool,
+    preview_priority: Option<Arc<Mutex<VecDeque<String>>>>,
+    changed_previews: HashSet<String>,
     pub(crate) all_mods: Vec<ModMeta>,
     pub(crate) active_mods: HashSet<String>,
     pub(crate) profile_load_failed: bool,
@@ -241,6 +253,7 @@ pub(crate) struct AppState {
     pub(crate) show_server_config: bool,
     pub(crate) server_config_edit: Option<config::ServerConfigEdit>,
     image_cache: HashMap<String, Option<slint::Image>>,
+    map_image_cache: RefCell<HashMap<String, slint::Image>>,
     active_conflicts: Overlaps,
     library_conflicts: Overlaps,
     duplicates: Candidates,
@@ -248,7 +261,8 @@ pub(crate) struct AppState {
     compare_pending: Option<(String, String)>,
     visible_mods: HashSet<String>,
     mod_positions: HashMap<String, usize>,
-    catalog_worker: worker::Latest<PathBuf, Catalog>,
+    catalog_worker: worker::Latest<(PathBuf, Arc<Snapshot>), Catalog>,
+    catalog_snapshot: Arc<Snapshot>,
     conflict_worker: worker::Latest<ConflictJob, ConflictResult>,
     index: Arc<Index>,
     pub(crate) catalog_ready: bool,
@@ -274,7 +288,9 @@ impl AppState {
             || config.target_path.is_empty()
             || config.server_bin_path.is_empty();
 
-        let preview_cache = map_previews.as_deref().and_then(mods::PreviewCache::open);
+        let preview_cache = map_previews
+            .as_deref()
+            .and_then(|dir| mods::PreviewCache::open(dir, data_dir));
         let mut state = Self {
             config,
             config_file,
@@ -285,6 +301,8 @@ impl AppState {
             preview_rx: None,
             preview_worker: None,
             preview_pending: false,
+            preview_priority: None,
+            changed_previews: HashSet::new(),
             all_mods: Vec::new(),
             active_mods: HashSet::new(),
             profile_load_failed: false,
@@ -303,6 +321,7 @@ impl AppState {
             show_server_config: false,
             server_config_edit: None,
             image_cache: HashMap::new(),
+            map_image_cache: RefCell::new(HashMap::new()),
             active_conflicts: HashMap::new(),
             library_conflicts: HashMap::new(),
             duplicates: HashMap::new(),
@@ -310,9 +329,10 @@ impl AppState {
             compare_pending: None,
             visible_mods: HashSet::new(),
             mod_positions: HashMap::new(),
-            catalog_worker: worker::Latest::new(|path: PathBuf, cancel| {
-                catalog::scan(&path, cancel)
+            catalog_worker: worker::Latest::new(|(path, previous), cancel| {
+                catalog::scan_incremental(&path, &previous, cancel)
             }),
+            catalog_snapshot: Arc::new(Snapshot::default()),
             conflict_worker: worker::Latest::new(
                 |(index, selected): (Arc<Index>, HashSet<String>), cancel| {
                     catalog::conflicts(&index, &selected, cancel)
@@ -350,8 +370,29 @@ impl AppState {
         self.all_mods
             .iter()
             .find(|m| m.category == "Maps" && m.map_path == path)
-            .map(mod_map_preview)
+            .map(|item| self.mod_map_preview(item))
             .unwrap_or_default()
+    }
+
+    fn mod_map_preview(&self, item: &ModMeta) -> slint::Image {
+        if item.preview_file.is_empty() {
+            return slint::Image::default();
+        }
+        if let Some(Some(image)) = self.image_cache.get(&item.filename) {
+            return image.clone();
+        }
+        let mut cache = self.map_image_cache.borrow_mut();
+        if let Some(image) = cache.get(&item.preview_file) {
+            return image.clone();
+        }
+        let Some(image) = mods::read_session_preview(Path::new(&item.preview_file)) else {
+            return slint::Image::default();
+        };
+        if cache.len() >= MAX_EAGER_MOD_MAPS {
+            cache.clear();
+        }
+        cache.insert(item.preview_file.clone(), image.clone());
+        image
     }
 
     pub(crate) fn get_map_items(&self, selected: &str) -> Vec<MapItem> {
@@ -394,7 +435,7 @@ impl AppState {
                     continue;
                 }
                 let img = if load_map_thumb(map_count, &map_path, selected) {
-                    mod_map_preview(m)
+                    self.mod_map_preview(m)
                 } else {
                     slint::Image::default()
                 };
@@ -432,9 +473,12 @@ impl AppState {
         // Drop old preview results and cancel old scan/conflict snapshots.
         self.preview_rx = None;
         self.preview_pending = false;
+        self.preview_priority = None;
+        self.changed_previews.clear();
         self.mod_preview_dir = None;
         self.all_mods.clear();
         self.image_cache.clear();
+        self.map_image_cache.get_mut().clear();
         self.active_conflicts.clear();
         self.library_conflicts.clear();
         self.duplicates.clear();
@@ -455,8 +499,10 @@ impl AppState {
             self.catalog_status = error;
             return;
         }
-        self.catalog_worker
-            .request(PathBuf::from(&self.config.storage_path));
+        self.catalog_worker.request((
+            PathBuf::from(&self.config.storage_path),
+            self.catalog_snapshot.clone(),
+        ));
     }
 
     pub(crate) fn poll_catalog(&mut self) -> bool {
@@ -470,7 +516,12 @@ impl AppState {
                         catalog.mods.len(),
                         catalog.rejected
                     );
-                    println!("Found {} valid mods in storage", catalog.mods.len());
+                    println!(
+                        "Found {} valid mods in storage ({} reused)",
+                        catalog.mods.len(),
+                        catalog.reused
+                    );
+                    self.catalog_snapshot = catalog.snapshot;
                     self.all_mods = catalog.mods;
                     self.mod_positions = self
                         .all_mods
@@ -607,9 +658,18 @@ impl AppState {
             .filter(|m| self.matches_current_filter(m, &query, &self.category_filter))
             .collect();
         let (_, _, range) = page_bounds(visible.len(), self.page, PAGE_SIZE);
-        let first: HashSet<_> = visible[range].iter().map(|m| m.filename.as_str()).collect();
-        let mut jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
-        jobs.sort_by_key(|name| !first.contains(name.as_str()));
+        let priority = Arc::new(Mutex::new(
+            visible[range].iter().map(|m| m.filename.clone()).collect(),
+        ));
+        let worker_priority = priority.clone();
+        let mut jobs: HashMap<_, _> = self
+            .all_mods
+            .iter()
+            .enumerate()
+            .map(|(index, item)| (item.filename.clone(), (index, item.stamp.clone())))
+            .collect();
+        let mut order: VecDeque<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
+        let prefer_raw = mods::prefer_raw_previews(jobs.len());
         let storage = PathBuf::from(&self.config.storage_path);
         let cache = self.preview_cache.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
@@ -619,18 +679,38 @@ impl AppState {
                 let mut written = 0u64;
                 let mut hits = 0usize;
                 let mut generated = 0usize;
-                for (index, filename) in jobs.into_iter().enumerate() {
+                while let Some((filename, (index, stamp))) =
+                    next_preview_job(&worker_priority, &mut order, &mut jobs)
+                {
                     let source = storage.join(&filename);
                     let base = worker_dir.path().join(format!("mod-{index}"));
-                    let result = mods::extract_zip_preview(&source, &base, cache.as_ref());
-                    let result = if let Some((path, hit)) = result {
+                    let still_current = || {
+                        stamp.as_ref().is_some_and(|expected| {
+                            platform::files::FileStamp::at(&source)
+                                .is_ok_and(|actual| actual == *expected)
+                        })
+                    };
+                    let result = still_current()
+                        .then(|| {
+                            mods::extract_session_preview(
+                                &source,
+                                &base,
+                                cache.as_ref(),
+                                prefer_raw,
+                            )
+                        })
+                        .flatten();
+                    let result = if let Some((path, hit, size)) = result {
+                        if !still_current() {
+                            let _ = fs::remove_file(path);
+                            continue;
+                        }
                         if hit {
                             hits += 1;
                         } else {
                             generated += 1;
                         }
-                        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(u64::MAX);
-                        if written.saturating_add(size) > 256 * 1024 * 1024 {
+                        if written.saturating_add(size) > mods::SESSION_PREVIEW_BUDGET {
                             let _ = fs::remove_file(path);
                             let _ = tx.send((String::new(), "Preview disk budget reached".into()));
                             break;
@@ -656,6 +736,7 @@ impl AppState {
                 self.mod_preview_dir = Some(dir);
                 self.preview_rx = Some(rx);
                 self.preview_worker = Some(worker);
+                self.preview_priority = Some(priority);
             }
             Err(e) => self.preview_warning = format!("Cannot start preview worker: {e}"),
         }
@@ -686,7 +767,10 @@ impl AppState {
                                 map_changed |= m.category == "Maps" && !m.map_path.is_empty();
                                 m.preview_file = path;
                                 self.image_cache.remove(&name);
-                                changed |= self.visible_mods.contains(&name);
+                                if self.visible_mods.contains(&name) {
+                                    self.changed_previews.insert(name);
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -700,6 +784,7 @@ impl AppState {
         }
         if done {
             self.preview_rx = None;
+            self.preview_priority = None;
         }
         (changed, map_changed)
     }
@@ -996,7 +1081,54 @@ impl AppState {
         )
     }
 
+    fn sync_catalog_status(&self, ui: &AppWindow) {
+        let conflict_error = if self
+            .conflict_status
+            .starts_with("Conflict analysis unavailable:")
+        {
+            self.conflict_status.as_str()
+        } else {
+            ""
+        };
+        ui.set_catalog_status(
+            format!(
+                "{}  {}  {}",
+                self.catalog_status, conflict_error, self.preview_warning
+            )
+            .trim()
+            .into(),
+        );
+    }
+
+    pub(crate) fn sync_previews_ui(&mut self, ui: &AppWindow) {
+        self.sync_catalog_status(ui);
+        let model = ui.get_mods();
+        let inspector = ui.get_inspector_open().then(|| ui.get_inspected_mod().name);
+        for i in 0..model.row_count() {
+            let Some(mut row) = model.row_data(i) else {
+                continue;
+            };
+            if !self.changed_previews.remove(row.name.as_str()) {
+                continue;
+            }
+            let image = self
+                .mod_positions
+                .get(row.name.as_str())
+                .and_then(|&index| self.all_mods.get(index))
+                .and_then(|item| mods::read_session_preview(Path::new(&item.preview_file)));
+            row.has_preview = image.is_some();
+            row.preview = image.clone().unwrap_or_default();
+            self.image_cache.insert(row.name.to_string(), image);
+            if inspector.as_ref() == Some(&row.name) {
+                ui.set_inspected_mod(row.clone());
+            }
+            model.set_row_data(i, row);
+        }
+        self.changed_previews.clear();
+    }
+
     pub(crate) fn sync_mods_ui(&mut self, ui: &AppWindow) {
+        self.changed_previews.clear();
         if matches!(self.sub_filter.as_str(), "overlaps" | "duplicates") && !self.catalog_ready {
             // No valid library result after refresh/failure. Do not leave
             // a stale overlap-only filter that looks like an empty result.
@@ -1045,28 +1177,21 @@ impl AppState {
         self.page = page_index;
         self.page_count = page_count;
         let page = &visible[range];
-        self.visible_mods = page.iter().map(|m| m.filename.clone()).collect();
+        let visible_mods = page.iter().map(|m| m.filename.clone()).collect();
+        if self.visible_mods != visible_mods {
+            if let Some(priority) = &self.preview_priority {
+                if let Ok(mut pending) = priority.lock() {
+                    *pending = page.iter().map(|m| m.filename.clone()).collect();
+                }
+            }
+            self.visible_mods = visible_mods;
+        }
         self.image_cache
-            .retain(|name, _| page.iter().any(|m| &m.filename == name));
+            .retain(|name, _| self.visible_mods.contains(name));
         ui.set_has_previous_page(self.page > 0);
         ui.set_has_next_page(self.page + 1 < self.page_count);
         ui.set_page_label(format!("Page {} / {}", self.page + 1, self.page_count).into());
-        let conflict_error = if self
-            .conflict_status
-            .starts_with("Conflict analysis unavailable:")
-        {
-            self.conflict_status.as_str()
-        } else {
-            ""
-        };
-        ui.set_catalog_status(
-            format!(
-                "{}  {}  {}",
-                self.catalog_status, conflict_error, self.preview_warning
-            )
-            .trim()
-            .into(),
-        );
+        self.sync_catalog_status(ui);
         ui.set_catalog_ready(self.catalog_ready);
         ui.set_conflicts_ready(self.conflicts_ready);
         let filtered: Vec<ModItem> = page
@@ -1090,12 +1215,7 @@ impl AppState {
                     Some(None) => (false, slint::Image::default()),
                     None => {
                         let img_opt = if !m.preview_file.is_empty() && m.preview_file != "none" {
-                            let p = Path::new(&m.preview_file);
-                            if p.exists() {
-                                slint::Image::load_from_path(p).ok()
-                            } else {
-                                None
-                            }
+                            mods::read_session_preview(Path::new(&m.preview_file))
                         } else {
                             None
                         };
@@ -1178,6 +1298,58 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn map_thumbnail_cache_is_reused_and_cleared_on_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = AppState::new(dir.path(), None);
+        let zip = dir.path().join("map.zip");
+        fs::write(&zip, mods::archive::fixtures::VALID_PREVIEW).unwrap();
+        let (path, _, _) =
+            mods::extract_session_preview(&zip, &dir.path().join("map"), None, true).unwrap();
+        let item = ModMeta {
+            filename: "map.zip".into(),
+            category: "Maps".into(),
+            preview_file: path.to_string_lossy().into_owned(),
+            ..ModMeta::default()
+        };
+        assert_eq!(app.mod_map_preview(&item).size().width, 640);
+        assert_eq!(app.map_image_cache.borrow().len(), 1);
+        assert_eq!(app.mod_map_preview(&item).size().width, 640);
+        assert_eq!(app.map_image_cache.borrow().len(), 1);
+        app.scan_mods();
+        assert!(app.map_image_cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn preview_priority_follows_latest_page_without_repeating_jobs() {
+        let mut order = VecDeque::from(["a".into(), "b".into(), "c".into(), "d".into()]);
+        let priority = Mutex::new(VecDeque::from(["b".into()]));
+        let mut jobs = HashMap::from([
+            ("a".into(), 0),
+            ("b".into(), 1),
+            ("c".into(), 2),
+            ("d".into(), 3),
+        ]);
+        assert_eq!(
+            next_preview_job(&priority, &mut order, &mut jobs),
+            Some(("b".into(), 1))
+        );
+        *priority.lock().unwrap() = VecDeque::from(["d".into(), "b".into(), "c".into()]);
+        assert_eq!(
+            next_preview_job(&priority, &mut order, &mut jobs),
+            Some(("d".into(), 3))
+        );
+        assert_eq!(
+            next_preview_job(&priority, &mut order, &mut jobs),
+            Some(("c".into(), 2))
+        );
+        assert_eq!(
+            next_preview_job(&priority, &mut order, &mut jobs),
+            Some(("a".into(), 0))
+        );
+        assert!(next_preview_job(&priority, &mut order, &mut jobs).is_none());
+    }
+
     #[test]
     fn deployment_worker_blocks_path_changes_and_preserves_snapshot_result() {
         let root = tempfile::tempdir().unwrap();

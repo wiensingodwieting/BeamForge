@@ -5,7 +5,8 @@ mod windows;
 use std::{fs, io, path::Path};
 #[cfg(target_os = "windows")]
 pub(crate) use windows::{
-    check_private_file, check_trusted_directory_tree, check_trusted_file, current_user_sid_string,
+    check_private_file, check_private_temp_directory, check_trusted_directory_tree,
+    check_trusted_file, current_user_sid_string,
 };
 
 pub(crate) fn validate_component(name: &str) -> Result<(), String> {
@@ -68,6 +69,42 @@ pub(crate) fn is_plain_dir(metadata: &fs::Metadata) -> bool {
 
 pub(crate) fn is_plain_file(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && !is_reparse(metadata)
+}
+
+#[cfg(target_os = "linux")]
+fn local_change_time_filesystem(kind: u32) -> bool {
+    [
+        libc::EXT4_SUPER_MAGIC as u32,
+        libc::XFS_SUPER_MAGIC as u32,
+        libc::BTRFS_SUPER_MAGIC as u32,
+        libc::TMPFS_MAGIC as u32,
+        libc::F2FS_SUPER_MAGIC as u32,
+    ]
+    .contains(&kind)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn supports_incremental_stamp(path: &Path) -> bool {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated, info is writable and initialized on success.
+    if unsafe { libc::statfs(path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    local_change_time_filesystem(unsafe { info.assume_init() }.f_type as u32)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn supports_incremental_stamp(path: &Path) -> bool {
+    open_plain_file(path).is_ok_and(|file| windows::supports_incremental_stamp(&file))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+pub(crate) fn supports_incremental_stamp(_: &Path) -> bool {
+    false
 }
 
 /// Every directory used to reach a managed session resource must be trusted,
@@ -153,6 +190,24 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
+    pub(crate) fn cacheable(&self, path: &Path) -> bool {
+        // The ext-family statfs magic is shared by legacy second-resolution filesystems.
+        // A zero subsecond ctime is conservatively treated as an unknown granularity.
+        #[cfg(target_os = "linux")]
+        if self.identity.3 == 0 {
+            return false;
+        }
+        supports_incremental_stamp(path)
+    }
+
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn modified(&self) -> std::time::SystemTime {
+        self.modified
+    }
+
     #[cfg(not(target_os = "windows"))]
     pub(crate) fn from_metadata(meta: &fs::Metadata) -> io::Result<Self> {
         if !is_plain_file(meta) {
@@ -288,6 +343,38 @@ pub(crate) fn preview_tempdir() -> io::Result<tempfile::TempDir> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn incremental_stamp_policy_rejects_synthesized_or_coarse_filesystems() {
+        for kind in [
+            libc::EXT4_SUPER_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+            libc::F2FS_SUPER_MAGIC,
+        ] {
+            assert!(local_change_time_filesystem(kind as u32));
+        }
+        for kind in [
+            libc::MSDOS_SUPER_MAGIC as u32,
+            libc::NFS_SUPER_MAGIC as u32,
+            libc::OVERLAYFS_SUPER_MAGIC as u32,
+            0x2011bab0, // exFAT
+            0xff534d42, // CIFS
+            0x65735546, // FUSE
+            0,
+        ] {
+            assert!(!local_change_time_filesystem(kind));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, b"old").unwrap();
+        let mut stamp = FileStamp::at(&file).unwrap();
+        stamp.identity.3 = 0;
+        assert!(!stamp.cacheable(&file));
+        assert!(!supports_incremental_stamp(&dir.path().join("missing")));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

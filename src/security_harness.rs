@@ -97,7 +97,13 @@ pub fn exercise(mode: u8, data: &[u8]) -> bool {
             let accepted = if mode == 2 {
                 let mut parsed =
                     crate::mods::archive::open(&path).expect("generated ZIP must be admitted");
-                match crate::mods::parse_mod_zip(&path, 0, archive.len() as u64, &mut parsed) {
+                match crate::mods::parse_mod_zip(
+                    &path,
+                    0,
+                    archive.len() as u64,
+                    &mut parsed,
+                    |_, _, _| Ok(()),
+                ) {
                     Ok(meta) => {
                         for field in [&meta.title, &meta.author] {
                             assert!(field.chars().count() <= 256);
@@ -109,7 +115,9 @@ pub fn exercise(mode: u8, data: &[u8]) -> bool {
                 }
             } else {
                 let base = root.join("thumbnail");
-                if let Some((output, _)) = crate::mods::extract_zip_preview(&path, &base, None) {
+                if let Some((output, _, _)) =
+                    crate::mods::extract_session_preview(&path, &base, None, false)
+                {
                     assert_eq!(output, base.with_extension("png"));
                     let (w, h) = image::image_dimensions(&output).expect("valid thumbnail");
                     assert!((1..=640).contains(&w) && (1..=360).contains(&h));

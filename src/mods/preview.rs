@@ -1,13 +1,13 @@
 use std::{
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-pub(crate) fn extract_zip_preview(
+fn decode_zip_preview(
     zip_path: &Path,
-    out_base: &Path,
     cache: Option<&super::PreviewCache>,
-) -> Option<(PathBuf, bool)> {
+) -> Option<(image::DynamicImage, bool)> {
     let mut archive = super::archive::open(zip_path).ok()?;
 
     let mut best_index = None;
@@ -151,6 +151,20 @@ pub(crate) fn extract_zip_preview(
         }
         (thumbnail, false)
     };
+    Some((thumbnail, hit))
+}
+
+#[cfg(test)]
+pub(crate) fn extract_zip_preview(
+    zip_path: &Path,
+    out_base: &Path,
+    cache: Option<&super::PreviewCache>,
+) -> Option<(PathBuf, bool)> {
+    let (thumbnail, hit) = decode_zip_preview(zip_path, cache)?;
+    Some((write_png(&thumbnail, out_base)?, hit))
+}
+
+fn write_png(thumbnail: &image::DynamicImage, out_base: &Path) -> Option<PathBuf> {
     let target = out_base.with_extension("png");
     let mut out = crate::platform::files::create_private_file(&target).ok()?;
     let result = thumbnail.write_to(&mut out, image::ImageFormat::Png);
@@ -159,7 +173,96 @@ pub(crate) fn extract_zip_preview(
         let _ = fs::remove_file(&target);
         return None;
     }
-    Some((target, hit))
+    Some(target)
+}
+
+const RAW_MAGIC: &[u8; 8] = b"BFRGBA01";
+const RAW_HEADER_LEN: usize = 16;
+pub(crate) const SESSION_PREVIEW_BUDGET: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn prefer_raw_previews(job_count: usize) -> bool {
+    let max_size = (RAW_HEADER_LEN + 640 * 360 * 4) as u64;
+    job_count as u64 <= SESSION_PREVIEW_BUDGET / max_size
+}
+
+fn raw_len(width: u32, height: u32) -> Option<usize> {
+    if width == 0 || height == 0 || width > 640 || height > 360 {
+        return None;
+    }
+    Some(width as usize * height as usize * 4)
+}
+
+// Session files avoid another PNG encode/decode cycle, even on a cache hit.
+pub(crate) fn extract_session_preview(
+    zip_path: &Path,
+    out_base: &Path,
+    cache: Option<&super::PreviewCache>,
+    prefer_raw: bool,
+) -> Option<(PathBuf, bool, u64)> {
+    let (thumbnail, hit) = decode_zip_preview(zip_path, cache)?;
+    if !prefer_raw {
+        let path = write_png(&thumbnail, out_base)?;
+        let size = fs::metadata(&path).ok()?.len();
+        return Some((path, hit, size));
+    }
+    let rgba = thumbnail.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let len = raw_len(width, height)?;
+    let target = out_base.with_extension("rgba");
+    let mut out = crate::platform::files::create_private_file(&target).ok()?;
+    let result = out
+        .write_all(RAW_MAGIC)
+        .and_then(|_| out.write_all(&width.to_le_bytes()))
+        .and_then(|_| out.write_all(&height.to_le_bytes()))
+        .and_then(|_| out.write_all(rgba.as_raw()));
+    drop(out);
+    if result.is_err() {
+        let _ = fs::remove_file(&target);
+        return None;
+    }
+    Some((target, hit, (RAW_HEADER_LEN + len) as u64))
+}
+
+pub(crate) fn read_session_preview(path: &Path) -> Option<slint::Image> {
+    let mut file = crate::platform::files::open_plain_file(path).ok()?;
+    if path.extension().is_some_and(|ext| ext == "png") {
+        if file.metadata().ok()?.len() > 2 * 1024 * 1024 {
+            return None;
+        }
+        let mut reader =
+            image::ImageReader::with_format(std::io::BufReader::new(file), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(640);
+        limits.max_image_height = Some(360);
+        limits.max_alloc = Some(4 * 1024 * 1024);
+        reader.limits(limits);
+        let rgba = reader.decode().ok()?.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            rgba.as_raw(),
+            width,
+            height,
+        );
+        return Some(slint::Image::from_rgba8(buffer));
+    }
+    let mut header = [0u8; RAW_HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if &header[..8] != RAW_MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    let len = raw_len(width, height)?;
+    if file.metadata().ok()?.len() != (RAW_HEADER_LEN + len) as u64 {
+        return None;
+    }
+    let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+    file.read_exact(buffer.make_mut_bytes()).ok()?;
+    let mut end = [0u8; 1];
+    if file.read(&mut end).ok()? != 0 {
+        return None;
+    }
+    Some(slint::Image::from_rgba8(buffer))
 }
 
 #[cfg(test)]
@@ -209,6 +312,51 @@ mod tests {
                 assert_eq!(base.with_extension("png").exists(), allowed);
             }
         }
+    }
+
+    #[test]
+    fn raw_session_preview_matches_png_and_validates_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("good.zip");
+        fs::write(&archive, fixtures::VALID_PREVIEW).unwrap();
+        let (raw, hit, len) =
+            extract_session_preview(&archive, &dir.path().join("raw"), None, true).unwrap();
+        assert!(!hit);
+        let (png, _) = extract_zip_preview(&archive, &dir.path().join("png"), None).unwrap();
+        let pixels = image::open(png).unwrap().into_rgba8();
+        let bytes = fs::read(&raw).unwrap();
+        assert_eq!(bytes.len() as u64, len);
+        assert_eq!(&bytes[RAW_HEADER_LEN..], pixels.as_raw());
+        let image = read_session_preview(&raw).unwrap();
+        assert_eq!(
+            (image.size().width, image.size().height),
+            pixels.dimensions()
+        );
+        let raw2 = dir.path().join("raw2");
+        let mut malformed = bytes;
+        malformed[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&raw2, &malformed).unwrap();
+        assert!(read_session_preview(&raw2).is_none());
+        malformed[8..12].copy_from_slice(&pixels.width().to_le_bytes());
+        malformed.pop();
+        fs::write(&raw2, &malformed).unwrap();
+        assert!(read_session_preview(&raw2).is_none());
+        assert!(extract_session_preview(&archive, &dir.path().join("raw"), None, true).is_none());
+    }
+
+    #[test]
+    fn large_catalog_uses_compact_previews_with_same_dimensions() {
+        assert!(prefer_raw_previews(188));
+        assert!(!prefer_raw_previews(300));
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("good.zip");
+        fs::write(&archive, fixtures::VALID_PREVIEW).unwrap();
+        let (path, _, len) =
+            extract_session_preview(&archive, &dir.path().join("compact"), None, false).unwrap();
+        assert_eq!(path.extension().unwrap(), "png");
+        assert_eq!(fs::metadata(&path).unwrap().len(), len);
+        let size = read_session_preview(&path).unwrap().size();
+        assert_eq!((size.width, size.height), (640, 360));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::{
     io,
     mem::{offset_of, size_of},
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
@@ -29,12 +29,12 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         CreateDirectoryW, CreateFileW, FileBasicInfo, FileIdInfo, FileStandardInfo, GetDriveTypeW,
-        GetFileInformationByHandleEx, CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL,
-        FILE_BASIC_INFO, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-        FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-        FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, WRITE_DAC,
-        WRITE_OWNER,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+        CREATE_NEW, DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+        FILE_WRITE_EA, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -361,6 +361,67 @@ pub(crate) fn check_private_file(path: &Path) -> Result<(), String> {
     check_file(path, true)
 }
 
+fn cache_filesystem_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS")
+}
+
+#[cfg(test)]
+#[test]
+fn incremental_stamp_filesystem_names_are_allowlisted() {
+    for name in ["NTFS", "ReFS", "ntfs"] {
+        assert!(cache_filesystem_name(name));
+    }
+    for name in ["FAT", "FAT32", "exFAT", "SMB", "", "Unknown"] {
+        assert!(!cache_filesystem_name(name));
+    }
+}
+
+pub(super) fn supports_incremental_stamp(file: &File) -> bool {
+    let mut path = [0u16; 4096];
+    let len = unsafe {
+        GetFinalPathNameByHandleW(
+            file.as_raw_handle(),
+            path.as_mut_ptr(),
+            path.len() as u32,
+            0,
+        )
+    } as usize;
+    if len == 0 || len >= path.len() {
+        return false;
+    }
+    let path = std::ffi::OsString::from_wide(&path[..len]);
+    let Some(Component::Prefix(prefix)) = Path::new(&path).components().next() else {
+        return false;
+    };
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return false,
+    };
+    let drive = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    if unsafe { GetDriveTypeW(drive.as_ptr()) } != 3 {
+        return false;
+    }
+    let mut name = [0u16; 32];
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return false;
+    }
+    name.iter().position(|&c| c == 0).is_some_and(|end| {
+        String::from_utf16(&name[..end]).is_ok_and(|name| cache_filesystem_name(&name))
+    })
+}
+
 pub(super) fn file_info(
     file: &File,
 ) -> io::Result<(FILE_ID_INFO, FILE_BASIC_INFO, FILE_STANDARD_INFO)> {
@@ -487,7 +548,7 @@ pub(super) fn private_temp_root() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn check_private_temp_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn check_private_temp_directory(path: &Path) -> io::Result<()> {
     let trusted = TrustedSids::load()?;
     directory_tree(path, &trusted, true).map_err(io::Error::other)?;
     let file = security_handle(path, true, 0)?;

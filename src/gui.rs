@@ -242,7 +242,7 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
                             Err(e) => show_toast(&ui_weak, format!("Apply error: {e}"), true),
                         }
                     }
-                    if catalog_changed || previews_changed {
+                    if catalog_changed {
                         st.sync_mods_ui(&ui);
                         if catalog_changed && !st.catalog_ready {
                             show_toast(&ui_weak, st.catalog_status.clone(), true);
@@ -253,6 +253,8 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
                         {
                             show_toast(&ui_weak, st.conflict_status.clone(), true);
                         }
+                    } else if previews_changed {
+                        st.sync_previews_ui(&ui);
                     }
                     if st.show_server_config
                         && (was_catalog_ready != st.catalog_ready || map_previews_changed)
@@ -1175,3 +1177,6 @@ mod tests {
         assert_eq!(reused.preview.size().width, 2);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod performance_smoke;

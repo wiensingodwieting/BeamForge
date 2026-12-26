@@ -86,6 +86,7 @@ pub(crate) fn parse_mod_zip(
     mtime: u64,
     size_bytes: u64,
     archive: &mut archive::Archive,
+    mut inspect_entry: impl FnMut(&str, u64, u32) -> Result<(), String>,
 ) -> Result<ModMeta, String> {
     let filename = path
         .file_name()
@@ -117,38 +118,32 @@ pub(crate) fn parse_mod_zip(
             let mut info_entries = Vec::new();
 
             for i in 0..archive.len() {
-                if let Ok(file) = archive.by_index_data(i) {
-                    if let Ok(name) = file.name() {
-                        if name.ends_with("/info.json")
-                            || name == "info.json"
-                            || name == "mod_info.json"
-                        {
-                            let mod_metadata = name == "info.json"
-                                || name == "mod_info.json"
-                                || ((name.starts_with("levels/") || name.starts_with("vehicles/"))
-                                    && name.matches('/').count() == 2);
-                            if info_entries.len() < 64 {
-                                info_entries.push((i, mod_metadata));
-                            } else if mod_metadata {
-                                ambiguous_version = true;
-                            }
-                        }
-                        if name.starts_with("levels/") {
-                            is_level = true;
-                            // A texture/patch or a README under levels/ is not
-                            // a selectable map. Only advertise a real level
-                            // descriptor, regardless of archive entry order.
-                            if map_path.is_empty()
-                                && name.ends_with("/info.json")
-                                && name.matches('/').count() == 2
-                            {
-                                map_path = format!("/{name}");
-                            }
-                        }
-                        if name.starts_with("vehicles/") {
-                            is_vehicle = true;
-                        }
+                let file = archive.by_index_data(i).map_err(|e| e.to_string())?;
+                let name = file.name().map_err(|e| e.to_string())?;
+                inspect_entry(&name, file.size(), file.crc32())?;
+                if name.ends_with("/info.json") || name == "info.json" || name == "mod_info.json" {
+                    let mod_metadata = name == "info.json"
+                        || name == "mod_info.json"
+                        || ((name.starts_with("levels/") || name.starts_with("vehicles/"))
+                            && name.matches('/').count() == 2);
+                    if info_entries.len() < 64 {
+                        info_entries.push((i, mod_metadata));
+                    } else if mod_metadata {
+                        ambiguous_version = true;
                     }
+                }
+                if name.starts_with("levels/") {
+                    is_level = true;
+                    // Only advertise an actual level descriptor, not a texture or README.
+                    if map_path.is_empty()
+                        && name.ends_with("/info.json")
+                        && name.matches('/').count() == 2
+                    {
+                        map_path = format!("/{name}");
+                    }
+                }
+                if name.starts_with("vehicles/") {
+                    is_vehicle = true;
                 }
             }
 
@@ -282,7 +277,7 @@ mod mod_name_tests {
             }
             drop(writer.finish().unwrap());
             let mut archive = super::archive::open(&path).unwrap();
-            let item = super::parse_mod_zip(&path, 0, 0, &mut archive).unwrap();
+            let item = super::parse_mod_zip(&path, 0, 0, &mut archive, |_, _, _| Ok(())).unwrap();
             assert_eq!(item.map_path, expected);
             assert_eq!(item.category, "Maps");
         }
@@ -326,7 +321,7 @@ mod mod_name_tests {
             }
             drop(writer.finish().unwrap());
             let mut archive = super::archive::open(&path).unwrap();
-            let parsed = super::parse_mod_zip(&path, 0, 0, &mut archive).unwrap();
+            let parsed = super::parse_mod_zip(&path, 0, 0, &mut archive, |_, _, _| Ok(())).unwrap();
             assert_eq!(parsed.version, expected);
         }
     }

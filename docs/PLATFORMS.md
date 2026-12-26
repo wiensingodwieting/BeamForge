@@ -11,7 +11,7 @@ verification and a real BeamMP test before being considered release-ready.
 | Deployment | Managed symlinks | Managed copies on fixed local drives |
 | Server process | Private process group/session | Native .exe in an owned Job Object |
 | Data directory | Existing application working directory | `%LOCALAPPDATA%\BeamForge` |
-| Persistent display-only preview cache | Optional | Session previews only |
+| Persistent display-only preview cache | Optional | Optional |
 
 Windows uses private user-owned directories, rejects reparse paths, file/device
 aliases, unsafe write permissions and hardlinks in managed files. It cannot
@@ -46,7 +46,10 @@ check is not native testing.
   removing any pending marker.
 - Confirm Linux checks and NixOS usage remain functional.
 
-Persistent Windows preview caching, automatic recovery of interrupted
-transactions, and full protection against hostile concurrent same-user
-writers remain open. Do not assume support for network/removable drives or
+On Windows the optional preview cache is stored in the private application
+data directory under `previews-v1`; on Linux it uses the user cache directory.
+A cache failure does not prevent normal archive scanning or preview generation.
+
+Automatic recovery of interrupted transactions and full protection against
+hostile concurrent same-user writers remain open. Do not assume support for network/removable drives or
 unsafe shared directories.
