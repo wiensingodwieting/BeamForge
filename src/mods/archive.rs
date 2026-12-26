@@ -55,7 +55,7 @@ pub(crate) fn open(path: &Path) -> Result<Archive, String> {
     {
         return Err("ZIP entries overlap or extend into the central directory".into());
     }
-    // Whole-archive validation also scans every gap, including sparse ZIP64 holes.
+    // Validate listed local headers; this does not search gaps for unlisted entries.
     for i in 0..archive.len() {
         let options = zip::ZipReadOptions::new().enforce_header_consistency(true);
         archive

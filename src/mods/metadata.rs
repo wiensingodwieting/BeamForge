@@ -8,6 +8,8 @@ pub(crate) struct ModMeta {
     pub(crate) title: String,
     pub(crate) category: String,
     pub(crate) author: String,
+    #[serde(default)]
+    pub(crate) version: String,
     pub(crate) size_bytes: u64,
     pub(crate) size_str: String,
     pub(crate) mtime: u64,
@@ -89,6 +91,8 @@ pub(crate) fn parse_mod_zip(
     let size_str = format_size(size_bytes);
     let mut title = String::new();
     let mut author = String::new();
+    let mut version: Option<String> = None;
+    let mut ambiguous_version = false;
     let mut category = String::new();
     let mut map_path = String::new();
 
@@ -106,10 +110,25 @@ pub(crate) fn parse_mod_zip(
         {
             let mut is_level = false;
             let mut is_vehicle = false;
+            let mut info_entries = Vec::new();
 
             for i in 0..archive.len() {
                 if let Ok(file) = archive.by_index_data(i) {
                     if let Ok(name) = file.name() {
+                        if name.ends_with("/info.json")
+                            || name == "info.json"
+                            || name == "mod_info.json"
+                        {
+                            let mod_metadata = name == "info.json"
+                                || name == "mod_info.json"
+                                || ((name.starts_with("levels/") || name.starts_with("vehicles/"))
+                                    && name.matches('/').count() == 2);
+                            if info_entries.len() < 64 {
+                                info_entries.push((i, mod_metadata));
+                            } else if mod_metadata {
+                                ambiguous_version = true;
+                            }
+                        }
                         if name.starts_with("levels/") {
                             is_level = true;
                             // A texture/patch or a README under levels/ is not
@@ -135,66 +154,60 @@ pub(crate) fn parse_mod_zip(
                 category = "Cars".into();
             }
 
-            let mut inspected = 0;
-            for i in 0..archive.len() {
-                let is_info = {
-                    if let Ok(f) = archive.by_index_data(i) {
-                        if let Ok(name) = f.name() {
-                            name.ends_with("/info.json")
-                                || name == "info.json"
-                                || name == "mod_info.json"
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
+            for (i, mod_metadata) in info_entries {
+                if let Ok(f) = archive.by_index(i) {
+                    if f.size() > archive::MAX_METADATA_BYTES as u64 {
+                        continue;
                     }
-                };
-
-                if is_info {
-                    if inspected >= 64 {
-                        break;
-                    }
-                    inspected += 1;
-                    if let Ok(f) = archive.by_index(i) {
-                        if f.size() > archive::MAX_METADATA_BYTES as u64 {
-                            continue;
-                        }
-                        if let Ok(buf) = archive::read_limited(f, archive::MAX_METADATA_BYTES) {
-                            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
-                                if let Some(obj) = val.as_object() {
-                                    if title.is_empty() {
-                                        if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
-                                            title = t.trim().to_string();
-                                        } else if let Some(n) =
-                                            obj.get("Name").and_then(|v| v.as_str())
-                                        {
-                                            let brand = obj
-                                                .get("Brand")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("");
-                                            title = format!("{} {}", brand, n).trim().to_string();
-                                        }
+                    if let Ok(buf) = archive::read_limited(f, archive::MAX_METADATA_BYTES) {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) {
+                            if let Some(obj) = val.as_object() {
+                                if title.is_empty() {
+                                    if let Some(t) = obj.get("title").and_then(|v| v.as_str()) {
+                                        title = t.trim().to_string();
+                                    } else if let Some(n) = obj.get("Name").and_then(|v| v.as_str())
+                                    {
+                                        let brand =
+                                            obj.get("Brand").and_then(|v| v.as_str()).unwrap_or("");
+                                        title = format!("{} {}", brand, n).trim().to_string();
                                     }
-                                    if author.is_empty() {
-                                        if let Some(a) = obj.get("Author").and_then(|v| v.as_str())
-                                        {
-                                            author = a.trim().to_string();
+                                }
+                                if mod_metadata {
+                                    for key in ["version", "Version"] {
+                                        if let Some(value) = obj.get(key) {
+                                            let Some(v) = value.as_str() else {
+                                                ambiguous_version = true;
+                                                continue;
+                                            };
+                                            let v = v.trim();
+                                            if version
+                                                .as_deref()
+                                                .is_some_and(|previous| previous != v)
+                                            {
+                                                ambiguous_version = true;
+                                            } else if version.is_none() {
+                                                version = Some(v.to_owned());
+                                            }
                                         }
                                     }
                                 }
+                                if author.is_empty() {
+                                    if let Some(a) = obj.get("Author").and_then(|v| v.as_str()) {
+                                        author = a.trim().to_string();
+                                    }
+                                }
                             }
-                            if title.is_empty() {
-                                let text = String::from_utf8_lossy(&buf);
-                                if let Some(pos) = text.find("\"title\"") {
-                                    if let Some(colon) = text[pos..].find(':') {
-                                        let after = &text[pos + colon + 1..];
-                                        if let Some(q1) = after.find('"') {
-                                            if let Some(q2) = after[q1 + 1..].find('"') {
-                                                let t = after[q1 + 1..q1 + 1 + q2].trim();
-                                                if !t.is_empty() && !t.contains('\n') {
-                                                    title = t.to_string();
-                                                }
+                        }
+                        if title.is_empty() {
+                            let text = String::from_utf8_lossy(&buf);
+                            if let Some(pos) = text.find("\"title\"") {
+                                if let Some(colon) = text[pos..].find(':') {
+                                    let after = &text[pos + colon + 1..];
+                                    if let Some(q1) = after.find('"') {
+                                        if let Some(q2) = after[q1 + 1..].find('"') {
+                                            let t = after[q1 + 1..q1 + 1 + q2].trim();
+                                            if !t.is_empty() && !t.contains('\n') {
+                                                title = t.to_string();
                                             }
                                         }
                                     }
@@ -222,6 +235,11 @@ pub(crate) fn parse_mod_zip(
         title,
         category: normalize_category(&category),
         author,
+        version: if ambiguous_version {
+            String::new()
+        } else {
+            display_field(version.as_deref().unwrap_or_default())
+        },
         size_bytes,
         size_str,
         mtime,
@@ -263,6 +281,49 @@ mod mod_name_tests {
             let item = super::parse_mod_zip(&path, 0, 0, &mut archive).unwrap();
             assert_eq!(item.map_path, expected);
             assert_eq!(item.category, "Maps");
+        }
+    }
+
+    #[test]
+    fn versions_are_explicit_unambiguous_strings() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        for (entries, expected) in [
+            (vec![("info.json", r#"{"version":"1.2"}"#)], "1.2"),
+            (
+                vec![("info.json", r#"{"version":"1.2","Version":"2.0"}"#)],
+                "",
+            ),
+            (vec![("info.json", r#"{"version":"","Version":"2.0"}"#)], ""),
+            (vec![("info.json", r#"{"version":1,"Version":"2.0"}"#)], ""),
+            (
+                vec![
+                    ("mod_info.json", r#"{"Version":"1.2"}"#),
+                    ("levels/track/info.json", r#"{"version":"1.3"}"#),
+                ],
+                "",
+            ),
+            (
+                vec![("vehicles/model/skins/info.json", r#"{"version":"2"}"#)],
+                "",
+            ),
+        ] {
+            let path = temp.path().join("mod-v1.zip");
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (name, text) in entries {
+                writer
+                    .start_file(
+                        name,
+                        zip::write::SimpleFileOptions::default()
+                            .compression_method(zip::CompressionMethod::Stored),
+                    )
+                    .unwrap();
+                writer.write_all(text.as_bytes()).unwrap();
+            }
+            drop(writer.finish().unwrap());
+            let mut archive = super::archive::open(&path).unwrap();
+            let parsed = super::parse_mod_zip(&path, 0, 0, &mut archive).unwrap();
+            assert_eq!(parsed.version, expected);
         }
     }
 

@@ -252,7 +252,7 @@ export component AppWindow inherits Window {
     in-out property <string> status_text: "";
     in-out property <bool> status_is_error: false;
     in-out property <string> active_category: "All";
-    in-out property <string> sub_filter: "all"; // "all", "active", "inactive", "overlaps"
+    in-out property <string> sub_filter: "all"; // "all", "active", "inactive", "overlaps", "duplicates"
     in-out property <int> total_count: 0;
     in-out property <int> active_count: 0;
     in-out property <int> inactive_count: 0;
@@ -285,6 +285,7 @@ export component AppWindow inherits Window {
     in-out property <int> conflict_count: 0;
     in property <int> library_conflict_count: 0;
     in property <bool> library_conflicts_ready: false;
+    in property <int> duplicate_count: 0;
     in property <string> confirm_title;
     in property <string> confirm_message;
     in property <string> confirm_label;
@@ -318,6 +319,8 @@ export component AppWindow inherits Window {
     callback preview_map(string);
     callback save_server_config(string, string, string, string, string, string, bool, string);
     callback open_mod_file(string);
+    callback verify_duplicate(string, string);
+    callback next_duplicate_peer(string, string);
     callback request_delete_mod(string);
     callback confirm_delete_mod(string);
     callback pick_storage();
@@ -767,7 +770,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     HorizontalLayout {
-                        spacing: 16px;
+                        spacing: 12px;
                         alignment: start;
                         SubFilterTab {
                             text: "All (" + root.total_count + ")";
@@ -790,15 +793,11 @@ export component AppWindow inherits Window {
                             is_active: root.sub_filter == "overlaps";
                             clicked => { root.filter_sub("overlaps"); }
                         }
-                        if root.conflicts_ready && root.conflict_count > 0: Text {
-                            text: root.conflict_count + " selected with overlaps";
-                            color: #f5ad82;
-                            font-size: 12px;
-                            min-width: 0px;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                            horizontal-alignment: right;
-                            vertical-alignment: center;
+                        SubFilterTab {
+                            text: "Dup. candidates (" + (root.catalog_ready ? root.duplicate_count + "" : "…") + ")";
+                            action_enabled: root.catalog_ready;
+                            is_active: root.sub_filter == "duplicates";
+                            clicked => { root.filter_sub("duplicates"); }
                         }
                     }
                     HorizontalLayout {
@@ -827,6 +826,8 @@ export component AppWindow inherits Window {
                             close_requested => { root.inspector_open = false; }
                             toggle(name, checked) => { root.toggle_mod(name, checked); }
                             reveal(name) => { root.open_mod_file(name); }
+                            compare(name, peer) => { root.verify_duplicate(name, peer); }
+                            next_peer(name, peer) => { root.next_duplicate_peer(name, peer); }
                             remove(name) => { root.request_delete_mod(name); }
                         }
                     }
@@ -840,6 +841,13 @@ export component AppWindow inherits Window {
                             min-width: 0px;
                             vertical-alignment: center;
                             horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: !root.catalog_ready ? "Selected overlaps: —" : (root.conflicts_ready ? root.conflict_count + " selected with overlaps" : "Selected overlaps: pending/unavailable");
+                            color: root.conflicts_ready && root.conflict_count > 0 ? #f5ad82 : #9ca3af;
+                            font-size: 11px;
+                            horizontal-stretch: 0;
+                            vertical-alignment: center;
                         }
                         ActionButton {
                             text: "Prev";

@@ -5,6 +5,7 @@ use crate::{
     mods::{
         self,
         catalog::{self, Catalog, Index, Overlaps},
+        duplicates::{self, Candidates, CompareJob},
         format_size, ModMeta,
     },
     platform, profiles, server, worker, AppWindow, MapItem, ModItem, PresetItem,
@@ -16,6 +17,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+const PAGE_SIZE: usize = 64;
 
 fn page_bounds(
     total: usize,
@@ -43,16 +46,18 @@ pub(crate) fn matches_filter(
     cat: &str,
     sub: &str,
     library_overlap: bool,
+    duplicate_candidate: bool,
 ) -> bool {
     (cat == "All" || m.category == cat)
         && (query.is_empty()
-            || [&m.filename, &m.title, &m.category, &m.author]
+            || [&m.filename, &m.title, &m.category, &m.author, &m.version]
                 .iter()
                 .any(|s| s.to_lowercase().contains(query)))
         && match sub {
             "active" => selected.contains(&m.filename),
             "inactive" => !selected.contains(&m.filename),
             "overlaps" => library_overlap,
+            "duplicates" => duplicate_candidate,
             _ => true,
         }
 }
@@ -209,7 +214,7 @@ pub(crate) struct AppState {
     pub(crate) current_preset: String,
     pub(crate) search_query: String,
     pub(crate) category_filter: String,
-    pub(crate) sub_filter: String, // "all", "active", "inactive", "overlaps"
+    pub(crate) sub_filter: String,
     pub(crate) show_settings: bool,
     pub(crate) show_new_profile_input: bool,
     pub(crate) server: server::Supervisor,
@@ -220,6 +225,11 @@ pub(crate) struct AppState {
     image_cache: HashMap<String, Option<slint::Image>>,
     active_conflicts: Overlaps,
     library_conflicts: Overlaps,
+    duplicates: Candidates,
+    compare_worker: worker::Latest<CompareJob, bool>,
+    compare_pending: Option<(String, String)>,
+    visible_mods: HashSet<String>,
+    mod_positions: HashMap<String, usize>,
     catalog_worker: worker::Latest<PathBuf, Catalog>,
     conflict_worker: worker::Latest<ConflictJob, ConflictResult>,
     index: Arc<Index>,
@@ -272,6 +282,11 @@ impl AppState {
             image_cache: HashMap::new(),
             active_conflicts: HashMap::new(),
             library_conflicts: HashMap::new(),
+            duplicates: HashMap::new(),
+            compare_worker: worker::Latest::new(duplicates::compare),
+            compare_pending: None,
+            visible_mods: HashSet::new(),
+            mod_positions: HashMap::new(),
             catalog_worker: worker::Latest::new(|path: PathBuf, cancel| {
                 catalog::scan(&path, cancel)
             }),
@@ -396,6 +411,11 @@ impl AppState {
         self.image_cache.clear();
         self.active_conflicts.clear();
         self.library_conflicts.clear();
+        self.duplicates.clear();
+        self.compare_worker.cancel();
+        self.compare_pending = None;
+        self.visible_mods.clear();
+        self.mod_positions.clear();
         self.index = Arc::new(Index::new());
         self.catalog_ready = false;
         self.conflicts_ready = false;
@@ -426,8 +446,15 @@ impl AppState {
                     );
                     println!("Found {} valid mods in storage", catalog.mods.len());
                     self.all_mods = catalog.mods;
+                    self.mod_positions = self
+                        .all_mods
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| (item.filename.clone(), index))
+                        .collect();
                     self.index = catalog.index;
                     self.library_conflicts = catalog.library_overlaps;
+                    self.duplicates = catalog.duplicates;
                     self.recalculate_conflicts();
                     self.start_previews();
                 }
@@ -455,7 +482,60 @@ impl AppState {
             }
             changed = true;
         }
+        if let Some(result) = self.compare_worker.poll() {
+            if let Some((left, right)) = self.compare_pending.take() {
+                if let Some(candidate) = self.duplicates.get_mut(&left) {
+                    candidate.record(&right, &result);
+                }
+                if let Some(candidate) = self.duplicates.get_mut(&right) {
+                    candidate.record(&left, &result);
+                }
+                changed = true;
+            }
+        }
         changed
+    }
+
+    pub(crate) fn verify_duplicate(&mut self, name: &str, peer: &str) -> Result<(), String> {
+        self.ensure_catalog_ready()?;
+        if self.compare_pending.is_some() {
+            return Err("Another byte comparison is running".into());
+        }
+        let candidate = self
+            .duplicates
+            .get(name)
+            .ok_or("No such candidate; Refresh and reselect")?;
+        if candidate.peer != peer || name == peer {
+            return Err("Candidate changed; reselect the archive".into());
+        }
+        let stamp = |filename: &str| {
+            self.all_mods
+                .iter()
+                .find(|item| item.filename == filename)
+                .and_then(|item| item.stamp.clone())
+                .ok_or("Archive not in current scan")
+        };
+        let job = CompareJob {
+            storage: PathBuf::from(&self.config.storage_path),
+            left: name.to_owned(),
+            right: peer.to_owned(),
+            left_stamp: stamp(name)?,
+            right_stamp: stamp(peer)?,
+        };
+        self.compare_pending = Some((job.left.clone(), job.right.clone()));
+        self.compare_worker.request(job);
+        Ok(())
+    }
+
+    pub(crate) fn next_duplicate_peer(&mut self, name: &str, peer: &str) -> Result<(), String> {
+        self.ensure_catalog_ready()?;
+        if self.compare_pending.is_some() {
+            return Err("A byte comparison is running".into());
+        }
+        self.duplicates
+            .get_mut(name)
+            .ok_or("No such candidate")?
+            .next_peer(name, peer)
     }
 
     pub(crate) fn ensure_catalog_ready(&self) -> Result<(), String> {
@@ -494,7 +574,16 @@ impl AppState {
         };
         let dir = std::sync::Arc::new(dir);
         let worker_dir = dir.clone();
-        let jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
+        let query = self.search_query.to_lowercase();
+        let visible: Vec<_> = self
+            .all_mods
+            .iter()
+            .filter(|m| self.matches_current_filter(m, &query, &self.category_filter))
+            .collect();
+        let (_, _, range) = page_bounds(visible.len(), self.page, PAGE_SIZE);
+        let first: HashSet<_> = visible[range].iter().map(|m| m.filename.as_str()).collect();
+        let mut jobs: Vec<_> = self.all_mods.iter().map(|m| m.filename.clone()).collect();
+        jobs.sort_by_key(|name| !first.contains(name.as_str()));
         let storage = PathBuf::from(&self.config.storage_path);
         let cache = self.preview_cache.clone();
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
@@ -562,14 +651,16 @@ impl AppState {
                         if name.is_empty() {
                             self.preview_warning = path;
                             changed = true;
-                        } else if let Some(m) =
-                            self.all_mods.iter_mut().find(|m| m.filename == name)
+                        } else if let Some(m) = self
+                            .mod_positions
+                            .get(&name)
+                            .and_then(|&i| self.all_mods.get_mut(i))
                         {
                             if m.preview_file != path {
                                 map_changed |= m.category == "Maps" && !m.map_path.is_empty();
                                 m.preview_file = path;
                                 self.image_cache.remove(&name);
-                                changed = true;
+                                changed |= self.visible_mods.contains(&name);
                             }
                         }
                     }
@@ -802,11 +893,12 @@ impl AppState {
             cat,
             &self.sub_filter,
             self.library_conflicts.contains_key(&item.filename),
+            self.duplicates.contains_key(&item.filename),
         )
     }
 
     pub(crate) fn sync_mods_ui(&mut self, ui: &AppWindow) {
-        if self.sub_filter == "overlaps" && !self.catalog_ready {
+        if matches!(self.sub_filter.as_str(), "overlaps" | "duplicates") && !self.catalog_ready {
             // No valid library result after refresh/failure. Do not leave
             // a stale overlap-only filter that looks like an empty result.
             self.sub_filter = "all".into();
@@ -844,8 +936,7 @@ impl AppState {
         ui.set_conflict_count(self.active_conflicts.len() as i32);
         ui.set_library_conflict_count(self.library_conflicts.len() as i32);
         ui.set_library_conflicts_ready(self.catalog_ready);
-
-        const PAGE_SIZE: usize = 64;
+        ui.set_duplicate_count(self.duplicates.len() as i32);
         let visible: Vec<_> = self
             .all_mods
             .iter()
@@ -855,15 +946,24 @@ impl AppState {
         self.page = page_index;
         self.page_count = page_count;
         let page = &visible[range];
+        self.visible_mods = page.iter().map(|m| m.filename.clone()).collect();
         self.image_cache
             .retain(|name, _| page.iter().any(|m| &m.filename == name));
         ui.set_has_previous_page(self.page > 0);
         ui.set_has_next_page(self.page + 1 < self.page_count);
         ui.set_page_label(format!("Page {} / {}", self.page + 1, self.page_count).into());
+        let conflict_error = if self
+            .conflict_status
+            .starts_with("Conflict analysis unavailable:")
+        {
+            self.conflict_status.as_str()
+        } else {
+            ""
+        };
         ui.set_catalog_status(
             format!(
                 "{}  {}  {}",
-                self.catalog_status, self.conflict_status, self.preview_warning
+                self.catalog_status, conflict_error, self.preview_warning
             )
             .trim()
             .into(),
@@ -881,6 +981,10 @@ impl AppState {
                     };
 
                 let library_desc = self.library_conflicts.get(&m.filename);
+                let duplicate = self.duplicates.get(&m.filename);
+                let peer = duplicate
+                    .and_then(|d| self.mod_positions.get(&d.peer))
+                    .and_then(|&i| self.all_mods.get(i));
 
                 let (has_preview, img) = match self.image_cache.get(&m.filename) {
                     Some(Some(img)) => (true, img.clone()),
@@ -908,6 +1012,16 @@ impl AppState {
                     title: m.title.clone().into(),
                     category: m.category.clone().into(),
                     author: m.author.clone().into(),
+                    version: m.version.clone().into(),
+                    archive_bytes: m.size_bytes.to_string().into(),
+                    duplicate_peer_bytes: peer
+                        .map(|m| m.size_bytes.to_string())
+                        .unwrap_or_default()
+                        .into(),
+                    duplicate_peer_version: peer
+                        .map(|m| m.version.as_str())
+                        .unwrap_or_default()
+                        .into(),
                     size_str: m.size_str.clone().into(),
                     checked: self.active_mods.contains(&m.filename),
                     has_preview,
@@ -919,6 +1033,17 @@ impl AppState {
                         .map(String::as_str)
                         .unwrap_or_default()
                         .into(),
+                    duplicate_kind: duplicate.map_or(0, |d| d.shown_kind()),
+                    duplicate_desc: duplicate
+                        .map(|d| d.description())
+                        .unwrap_or_default()
+                        .into(),
+                    duplicate_peer: duplicate
+                        .map(|d| d.peer.as_str())
+                        .unwrap_or_default()
+                        .into(),
+                    duplicate_peer_count: duplicate.map_or(0, |d| d.peer_count()),
+                    duplicate_busy: self.compare_pending.is_some(),
                 }
             })
             .collect();
@@ -1046,16 +1171,48 @@ mod tests {
         };
         let selected = HashSet::new();
         assert!(matches_filter(
-            &item, &selected, "toyota", "Cars", "overlaps", true
+            &item, &selected, "toyota", "Cars", "overlaps", true, false
         ));
         assert!(!matches_filter(
-            &item, &selected, "toyota", "Cars", "overlaps", false
+            &item, &selected, "toyota", "Cars", "overlaps", false, false
         ));
         assert!(!matches_filter(
-            &item, &selected, "nissan", "Cars", "overlaps", true
+            &item, &selected, "nissan", "Cars", "overlaps", true, false
         ));
         assert!(!matches_filter(
-            &item, &selected, "toyota", "Maps", "overlaps", true
+            &item, &selected, "toyota", "Maps", "overlaps", true, false
+        ));
+    }
+
+    #[test]
+    fn duplicate_filter_is_independent_of_overlaps_and_searches_metadata_version() {
+        let item = ModMeta {
+            filename: "archive.zip".into(),
+            category: "Cars".into(),
+            version: "v1.2".into(),
+            ..Default::default()
+        };
+        let selected = HashSet::new();
+        assert!(matches_filter(
+            &item,
+            &selected,
+            "v1.2",
+            "Cars",
+            "duplicates",
+            false,
+            true
+        ));
+        assert!(!matches_filter(
+            &item,
+            &selected,
+            "",
+            "Cars",
+            "duplicates",
+            true,
+            false
+        ));
+        assert!(!matches_filter(
+            &item, &selected, "", "Cars", "overlaps", false, true
         ));
     }
 
@@ -1069,13 +1226,13 @@ mod tests {
         };
         let selected = HashSet::from([item.filename.clone()]);
         assert!(matches_filter(
-            &item, &selected, "toyota", "Cars", "active", false
+            &item, &selected, "toyota", "Cars", "active", false, false
         ));
         assert!(!matches_filter(
-            &item, &selected, "toyota", "Cars", "inactive", false
+            &item, &selected, "toyota", "Cars", "inactive", false, false
         ));
         assert!(!matches_filter(
-            &item, &selected, "toyota", "Maps", "all", false
+            &item, &selected, "toyota", "Maps", "all", false, false
         ));
     }
 }

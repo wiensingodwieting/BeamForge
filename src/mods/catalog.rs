@@ -1,5 +1,5 @@
 //! Read-only catalog indexing and conflict summaries, independent of Slint.
-use super::{archive, parse_mod_zip, ModMeta};
+use super::{archive, duplicates, parse_mod_zip, ModMeta};
 use crate::{filesystem::deployment, platform::files};
 use std::{
     collections::{HashMap, HashSet},
@@ -24,6 +24,7 @@ pub(crate) struct Catalog {
     pub(crate) mods: Vec<ModMeta>,
     pub(crate) index: Arc<Index>,
     pub(crate) library_overlaps: Overlaps,
+    pub(crate) duplicates: duplicates::Candidates,
     pub(crate) rejected: usize,
 }
 
@@ -57,6 +58,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         mods: Vec::new(),
         index: Arc::new(HashMap::new()),
         library_overlaps: HashMap::new(),
+        duplicates: HashMap::new(),
         rejected: 0,
     };
     if storage.as_os_str().is_empty() {
@@ -66,6 +68,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         return Err("Storage must be a regular directory".into());
     }
     let mut index = Index::new();
+    let mut fingerprints = HashMap::new();
     let mut bytes = 0usize;
     let mut paths = 0usize;
     let mut text_bytes = 0usize;
@@ -117,6 +120,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
                 &item.filename,
                 &item.title,
                 &item.author,
+                &item.version,
                 &item.category,
                 &item.map_path,
                 &item.size_str,
@@ -132,10 +136,16 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         }
         let stamp = files::FileStamp::from_metadata(&meta).map_err(|e| e.to_string())?;
         let mut resources = Vec::new();
+        let mut fingerprint_entries = Vec::with_capacity(zip.len());
         for i in 0..zip.len() {
             cancelled(cancel)?;
             let entry = zip.by_index_data(i).map_err(|e| e.to_string())?;
             let name = entry.name().map_err(|e| e.to_string())?;
+            fingerprint_entries.push(duplicates::entry_fingerprint(
+                &name,
+                entry.size(),
+                entry.crc32(),
+            ));
             if let Some(resource) = resource_name(&name) {
                 paths = paths.saturating_add(1);
                 bytes = bytes.saturating_add(resource.len());
@@ -157,6 +167,10 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
         }
         item.stamp = Some(stamp);
         index.insert(name.to_owned(), resources);
+        fingerprints.insert(
+            name.to_owned(),
+            duplicates::archive_fingerprint(&mut fingerprint_entries),
+        );
         catalog.mods.push(item);
     }
     cancelled(cancel)?;
@@ -170,6 +184,7 @@ pub(crate) fn scan(storage: &Path, cancel: &AtomicBool) -> Result<Catalog, Strin
     // draft/profile. This runs off the UI thread and shares the same bounded
     // index as the selected-only analysis; profile edits do not repeat it.
     catalog.library_overlaps = library_conflicts(&index, cancel)?;
+    catalog.duplicates = duplicates::candidates(&catalog.mods, &index, &fingerprints, cancel)?;
     catalog.index = Arc::new(index);
     Ok(catalog)
 }

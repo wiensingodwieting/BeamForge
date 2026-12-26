@@ -4,7 +4,7 @@
 use std::{
     cell::RefCell,
     fs::File,
-    io::{self, Read, Seek, SeekFrom},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     rc::Rc,
 };
 
@@ -20,6 +20,8 @@ const ZIP64_LOCATOR: &[u8] = b"PK\x06\x07";
 const CENTRAL: &[u8] = b"PK\x01\x02";
 const EOCD_BYTES: usize = 22;
 const TAIL_BYTES: u64 = 65_535 + 22;
+// Coalesce small header reads without fetching KiBs of unrelated asset data per seek.
+const HEADER_READ_AHEAD: usize = 256;
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[i], b[i + 1]])
@@ -217,7 +219,7 @@ fn snapshot(reader: &mut (impl Read + Seek), len: u64) -> Result<Window, String>
 /// construction the same open descriptor supplies payloads; no unsafe metadata
 /// reuse, no reopening by path. The descriptor is not an immutable payload.
 pub(crate) struct ArchiveReader {
-    file: File,
+    file: BufReader<File>,
     window: Rc<RefCell<Option<Window>>>,
     pos: u64,
     len: u64,
@@ -241,7 +243,10 @@ impl Read for ArchiveReader {
                 n
             }
         } else {
-            if self.file_pos != Some(self.pos) {
+            let skip = self.file_pos.take().and_then(|p| self.pos.checked_sub(p));
+            if let Some(n) = skip.filter(|&n| n <= self.file.buffer().len() as u64) {
+                self.file.consume(n as usize);
+            } else {
                 self.file.seek(SeekFrom::Start(self.pos))?;
             }
             let read = self.file.read(&mut out[..n])?;
@@ -271,7 +276,7 @@ pub(super) fn open(mut file: File, len: u64) -> Result<zip::ZipArchive<ArchiveRe
     let start = window.start;
     let shared = Rc::new(RefCell::new(Some(window)));
     let reader = ArchiveReader {
-        file,
+        file: BufReader::with_capacity(HEADER_READ_AHEAD, file),
         window: shared.clone(),
         pos: 0,
         len,
@@ -457,6 +462,46 @@ mod tests {
     }
 
     #[test]
+    fn buffered_payload_reader_matches_cursor_across_seeks_and_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payload");
+        let data: Vec<_> = (0..HEADER_READ_AHEAD * 4)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut reader = ArchiveReader {
+            file: BufReader::with_capacity(HEADER_READ_AHEAD, File::open(path).unwrap()),
+            window: Rc::new(RefCell::new(None)),
+            pos: 0,
+            len: data.len() as u64,
+            file_pos: None,
+        };
+        let mut reference = Cursor::new(&data);
+        for (seek, count) in [
+            (SeekFrom::Start(3), 16),
+            (SeekFrom::Current(12), 40),
+            (SeekFrom::Start(HEADER_READ_AHEAD as u64 - 8), 32),
+            (SeekFrom::Current(-30), HEADER_READ_AHEAD + 1),
+            (SeekFrom::End(-9), 16),
+            (SeekFrom::End(7), 1),
+            (SeekFrom::Start(0), data.len()),
+        ] {
+            assert_eq!(reader.seek(seek).unwrap(), reference.seek(seek).unwrap());
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            (&mut reader)
+                .take(count as u64)
+                .read_to_end(&mut got)
+                .unwrap();
+            (&mut reference)
+                .take(count as u64)
+                .read_to_end(&mut expected)
+                .unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn snapshot_is_not_replaced_by_later_file_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.zip");
@@ -468,7 +513,7 @@ mod tests {
         let shared = Rc::new(RefCell::new(Some(window)));
         std::fs::write(&path, vec![0; data.len()]).unwrap();
         let mut reader = ArchiveReader {
-            file,
+            file: BufReader::with_capacity(HEADER_READ_AHEAD, file),
             window: shared.clone(),
             pos: 0,
             len: data.len() as u64,

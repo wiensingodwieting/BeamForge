@@ -236,11 +236,11 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                         {
                             show_toast(&ui_weak, st.conflict_status.clone(), true);
                         }
-                        if st.show_server_config
-                            && (was_catalog_ready != st.catalog_ready || map_previews_changed)
-                        {
-                            refresh_maps(&ui, &st);
-                        }
+                    }
+                    if st.show_server_config
+                        && (was_catalog_ready != st.catalog_ready || map_previews_changed)
+                    {
+                        refresh_maps(&ui, &st);
                     }
                     if ui.get_server_running() != running {
                         ui.set_server_running(running);
@@ -892,6 +892,38 @@ pub(crate) fn run() -> Result<(), slint::PlatformError> {
                 });
             if let Err(e) = result {
                 show_toast(&ui_weak, e, true);
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_verify_duplicate(move |name, peer| {
+            let mut st = state.borrow_mut();
+            match st.verify_duplicate(&name, &peer) {
+                Ok(()) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        st.sync_mods_ui(&ui);
+                    }
+                }
+                Err(e) => show_toast(&ui_weak, e, true),
+            }
+        });
+    }
+
+    {
+        let state = state.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_next_duplicate_peer(move |name, peer| {
+            let mut st = state.borrow_mut();
+            match st.next_duplicate_peer(&name, &peer) {
+                Ok(()) => {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        st.sync_mods_ui(&ui);
+                    }
+                }
+                Err(e) => show_toast(&ui_weak, e, true),
             }
         });
     }

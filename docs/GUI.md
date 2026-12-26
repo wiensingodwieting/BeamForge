@@ -31,6 +31,15 @@ root metadata/preview files and text documentation are excluded by the existing
 index rules. Identical/shared resources or intentional patches may be harmless.
 Pending or unavailable analysis is not proof that there are no conflicts.
 
+Dup. candidates is separate from Overlaps. Matching entry metadata
+(names, sizes and CRCs) identifies possible copies, not proven identical ZIPs.
+Related titles, resource sets or map paths may instead indicate different
+releases or unrelated modifications. The inspector shows actual archive names
+and declared version when available. Choose a peer and compare ZIP bytes on
+demand (up to 1 GiB per ZIP); no payload hashing is performed merely to list
+candidates. A different byte stream may still contain the same packed mod.
+The comparison does not identify an original or delete an archive.
+
 Grid is the default when no saved preference is available. On Linux the last
 Grid/List mode is saved on normal exit in the optional private preview cache.
 Deleting the cache resets this preference. Windows still defaults to Grid until

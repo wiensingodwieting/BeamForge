@@ -28,6 +28,17 @@ component ModPreview inherits Rectangle {
     }
 }
 
+component DuplicateLabel inherits Text {
+    in property <int> kind;
+    text: root.kind == 3 ? "Identical bytes" : (root.kind == 2 ? "Possible dup." : "Related");
+    color: #c4b5fd;
+    font-size: 11px;
+    font-weight: 500;
+    overflow: elide;
+    min-width: 0px;
+    vertical-alignment: center;
+}
+
 component ModCard inherits Rectangle {
     in property <ModItem> item;
     in property <bool> focused_item;
@@ -59,6 +70,15 @@ component ModCard inherits Rectangle {
             overflow: elide;
             vertical-alignment: center;
         }
+        if root.item.duplicate_kind > 0: Text {
+            text: root.item.name;
+            color: #aab4c2;
+            font-size: 10px;
+            height: 16px;
+            min-width: 0px;
+            overflow: elide;
+            vertical-alignment: center;
+        }
         HorizontalLayout {
             spacing: 4px;
             height: 18px;
@@ -79,6 +99,21 @@ component ModCard inherits Rectangle {
             }
         }
     }
+    if root.item.duplicate_kind > 0: Rectangle {
+        x: 10px;
+        y: 10px;
+        width: min(108px, root.width - 44px);
+        height: 20px;
+        background: #28223d;
+        border-width: 1px;
+        border-color: #594678;
+        border-radius: 4px;
+        HorizontalLayout {
+            padding-left: 5px;
+            padding-right: 5px;
+            DuplicateLabel { kind: root.item.duplicate_kind; }
+        }
+    }
     // Independent hit target on top of the preview, not inside the body action.
     CustomCheckbox {
         x: root.width - self.width - 10px;
@@ -94,6 +129,7 @@ component ModRow inherits Rectangle {
     in property <bool> focused_item;
     in property <bool> ready;
     in property <bool> wide;
+    in property <bool> compact;
     callback inspect();
     callback toggle();
     height: 52px;
@@ -112,7 +148,7 @@ component ModRow inherits Rectangle {
                 toggled => { if (root.ready) { root.toggle(); } }
             }
         }
-        ModPreview { item: root.item; width: 62px; }
+        if !root.compact: ModPreview { item: root.item; width: 62px; }
         VerticalLayout {
             spacing: 1px;
             horizontal-stretch: 1;
@@ -140,7 +176,7 @@ component ModRow inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        Text {
+        if !root.compact: Text {
             text: root.item.size_str;
             color: #aeb8c6;
             width: 58px;
@@ -149,14 +185,22 @@ component ModRow inherits Rectangle {
             horizontal-alignment: right;
             overflow: elide;
         }
-        Text {
-            text: root.item.has_library_conflict ? "Overlap" : (root.item.checked ? "Selected" : "—");
-            color: root.item.has_library_conflict ? #f5ad82 : #a8c9f9;
-            width: 58px;
-            font-size: 11px;
-            vertical-alignment: center;
-            horizontal-alignment: right;
-            overflow: elide;
+        VerticalLayout {
+            width: 86px;
+            spacing: 1px;
+            alignment: center;
+            if root.item.duplicate_kind > 0: DuplicateLabel {
+                kind: root.item.duplicate_kind;
+                horizontal-alignment: right;
+            }
+            if root.item.has_library_conflict || root.item.duplicate_kind == 0: Text {
+                text: root.item.has_library_conflict ? "Overlap" : (root.item.checked ? "Selected" : "—");
+                color: root.item.has_library_conflict ? #f5ad82 : #a8c9f9;
+                font-size: 11px;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
     }
     Rectangle { y: parent.height - 1px; height: 1px; width: 100%; background: #2b3038; }
@@ -178,6 +222,7 @@ export component ModLibrary inherits Rectangle {
     clip: true;
     // Reserve room for the scroll bar. The page is limited to 64 items by Rust.
     private property <length> grid_width: max(1px, root.width - 22px);
+    private property <bool> compact_rows: root.width < 430px;
     private property <int> columns: max(1, min(6, floor(root.grid_width / 182px)));
     private property <length> card_width: (root.grid_width - (root.columns + 1) * 8px) / root.columns;
     private property <length> card_height: 196px;
@@ -212,13 +257,13 @@ export component ModLibrary inherits Rectangle {
             height: 30px;
             background: #232932;
             HorizontalLayout {
-                padding-left: 96px;
+                padding-left: root.compact_rows ? 34px : 96px;
                 padding-right: 24px;
                 spacing: 8px;
                 Text { text: "MOD / ARCHIVE"; color: #aeb8c6; font-size: 10px; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
                 if root.width >= 520px: Text { text: "TYPE"; color: #aeb8c6; font-size: 10px; width: 68px; vertical-alignment: center; }
-                Text { text: "SIZE"; color: #aeb8c6; font-size: 10px; width: 58px; horizontal-alignment: right; vertical-alignment: center; }
-                Text { text: "STATUS"; color: #aeb8c6; font-size: 10px; width: 58px; horizontal-alignment: right; vertical-alignment: center; }
+                if !root.compact_rows: Text { text: "SIZE"; color: #aeb8c6; font-size: 10px; width: 58px; horizontal-alignment: right; vertical-alignment: center; }
+                Text { text: "STATUS"; color: #aeb8c6; font-size: 10px; width: 86px; horizontal-alignment: right; vertical-alignment: center; }
             }
         }
         ListView {
@@ -228,6 +273,7 @@ export component ModLibrary inherits Rectangle {
                 item: entry;
                 ready: root.ready;
                 wide: root.width >= 520px;
+                compact: root.compact_rows;
                 focused_item: root.inspected_name == entry.name;
                 inspect => { root.inspect(entry); }
                 toggle => { root.toggle(entry.name, !entry.checked); }
@@ -245,6 +291,8 @@ export component ModInspector inherits Rectangle {
     callback close_requested();
     callback toggle(string, bool);
     callback reveal(string);
+    callback compare(string, string);
+    callback next_peer(string, string);
     callback remove(string);
     background: #1b2027;
     border-width: 1px;
@@ -292,8 +340,78 @@ export component ModInspector inherits Rectangle {
                 Rectangle { height: 1px; background: #343b45; }
                 Text { text: "Archive"; color: #aeb8c6; font-size: 11px; }
                 Text { text: root.item.name; color: #e4eaf2; font-size: 12px; wrap: char-wrap; }
+                if root.item.duplicate_kind > 0 && root.item.archive_bytes != "": Text {
+                    text: "ZIP size: " + root.item.archive_bytes + " bytes";
+                    color: #aeb8c6;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
                 Text { text: "Author"; color: #aeb8c6; font-size: 11px; }
                 Text { text: root.item.author == "" ? "Not specified" : root.item.author; color: #e4eaf2; font-size: 12px; wrap: char-wrap; }
+                if root.item.version != "" || root.item.duplicate_kind > 0: Text {
+                    text: "Declared version: " + (root.item.version != "" ? root.item.version : "Not declared");
+                    color: #aeb8c6;
+                    font-size: 12px;
+                    wrap: char-wrap;
+                }
+                if root.item.duplicate_kind > 0: VerticalLayout {
+                    spacing: 7px;
+                    Rectangle { height: 1px; background: #343b45; }
+                    Text { text: "Duplicate candidates"; color: #e4eaf2; font-size: 14px; font-weight: 600; }
+                    Text {
+                        text: root.item.duplicate_kind == 3 ? "Identical ZIP bytes in the compared pair" : (root.item.duplicate_kind == 2 ? "Possible duplicate — ZIP metadata fingerprint matches" : "Related archives — not confirmed duplicates");
+                        color: #c4b5fd;
+                        font-size: 12px;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: root.item.duplicate_desc;
+                        color: #d1d5e3;
+                        font-size: 12px;
+                        wrap: char-wrap;
+                    }
+                    if root.item.duplicate_peer != "": VerticalLayout {
+                        spacing: 5px;
+                        Text {
+                            text: "Compare with (" + root.item.duplicate_peer_count + " candidate" + (root.item.duplicate_peer_count == 1 ? "" : "s") + "):";
+                            color: #aeb8c6;
+                            font-size: 11px;
+                        }
+                        Text { text: root.item.duplicate_peer; color: #e4eaf2; font-size: 12px; wrap: char-wrap; }
+                        if root.item.duplicate_peer_bytes != "": Text {
+                            text: "ZIP size: " + root.item.duplicate_peer_bytes + " bytes";
+                            color: #aeb8c6;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        Text {
+                            text: "Declared version: " + (root.item.duplicate_peer_version != "" ? root.item.duplicate_peer_version : "Not declared");
+                            color: #aeb8c6;
+                            font-size: 12px;
+                            wrap: char-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton {
+                                text: root.item.duplicate_busy ? "Comparing…" : "Compare ZIP bytes";
+                                action_enabled: root.ready && !root.item.duplicate_busy;
+                                clicked => { root.compare(root.item.name, root.item.duplicate_peer); }
+                            }
+                            if root.item.duplicate_peer_count > 1: ActionButton {
+                                text: "Next peer";
+                                action_enabled: root.ready && !root.item.duplicate_busy;
+                                clicked => { root.next_peer(root.item.name, root.item.duplicate_peer); }
+                            }
+                        }
+                    }
+                    Text {
+                        text: "Comparison is read-only. A match does not determine which archive is safe to delete.";
+                        color: #aeb8c6;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
                 Rectangle { height: 1px; background: #343b45; }
                 ActionButton {
                     text: root.item.checked ? "Remove from selection" : "Add to selection";
@@ -311,7 +429,7 @@ export component ModInspector inherits Rectangle {
                 Rectangle { height: 1px; background: #343b45; }
                 Text { text: "Resource overlaps"; color: #e4eaf2; font-size: 14px; font-weight: 600; }
                 Text {
-                    text: "Shared indexed paths indicate possible interactions, not proven incompatibility.";
+                    text: "Shared resource paths are not proof of a duplicate or an incompatibility.";
                     color: #aeb8c6;
                     font-size: 11px;
                     wrap: word-wrap;
