@@ -68,14 +68,35 @@ safety behavior. Actual power-loss testing remains required.
    may the reviewed marker be archived away. Do not blindly run rm -rf, follow
    symlinks or run a bulk deletion/migration command.
 5. Verify the recovered target, then select it in BeamForge and retry with an
-   isolated copy first. For legacy 0.3.x unmanaged links, do not claim ownership
-   automatically. Back up and use a clean dedicated target or manually migrate
-   only links of known origin. Do not move/delete the storage archives.
+   isolated copy first. Do not move/delete the storage archives.
+
+## Explicit migration of legacy Linux links
+
+BeamForge 0.3.x created absolute, same-name Storage ZIP symlinks in Client,
+without a managed manifest. With no manifest or pending transaction, Apply can
+offer a separate **Register links** confirmation for this exact layout. Confirm
+only if you recognize the old deployment. This registers all existing matching
+links; it does not change links, archives, a profile, or the selected draft.
+A second Apply is needed to deploy the draft normally.
+
+Migration requires private, canonical Storage and Client directories, verified
+same-name regular sources, and direct raw link targets. Relative, dangling,
+foreign ZIP links, regular ZIP files, mixed layouts, or non-ZIP links into
+Storage are not adopted. An existing manifest or pending transaction is never
+replaced to force migration. Review blocked layouts and back up the Client
+entries (symlinks as symlinks) outside Client instead of removing originals.
+
+The confirmed paths and file identities are rechecked under the transaction
+lock. Only an initially absent manifest is published with no overwrite. An
+interrupted migration leaves a recovery marker; the before manifest was absent
+and no Client link was added or removed. The normal Start preflight still
+checks all listed ZIPs and refuses foreign archives. A successful migration is
+not a payload validation or cryptographic proof of past ownership.
 
 This procedure is intentionally conservative. It is not automatic recovery,
 not full multi-file atomicity, and not protection against hostile concurrent
 modification by another process of the same user. Complete TOCTOU protection,
-strong source identity (including after deployment), legacy migration tooling, and complete native Windows verification remain open.
+strong source identity (including after deployment) and complete native Windows verification remain open.
 
 PATCH-0011 adds a metadata-based stale archive check before Apply/Start,
 not a cryptographic content guarantee. Refresh after replacing an archive.

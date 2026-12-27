@@ -2,7 +2,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{symlink, DirBuilderExt, OpenOptionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const MANIFEST: &str = ".beamforge-managed.json";
@@ -15,6 +16,7 @@ fn err(e: impl std::fmt::Display) -> String {
 }
 
 use super::validate_name;
+use crate::platform::files::{self, FileStamp};
 
 fn roots(storage: &Path, target: &Path) -> Result<(PathBuf, PathBuf)> {
     if !storage.is_dir() || !target.is_dir() {
@@ -178,6 +180,265 @@ fn refuse_legacy_links(target: &Path, storage: &Path, old: &Links) -> Result<()>
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LegacyPlan {
+    storage: PathBuf,
+    target: PathBuf,
+    storage_id: (u64, u64),
+    target_id: (u64, u64),
+    links: BTreeMap<String, LegacyLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LegacyLink {
+    destination: PathBuf,
+    link_id: (u64, u64, i64, i64),
+    source_stamp: FileStamp,
+}
+
+impl LegacyPlan {
+    pub(crate) fn confirmation(&self) -> String {
+        fn short(value: String, limit: usize) -> String {
+            if value.chars().count() <= limit {
+                return value;
+            }
+            let half = (limit - 1) / 2;
+            let head: String = value.chars().take(half).collect();
+            let tail: String = value
+                .chars()
+                .rev()
+                .take(half)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{head}…{tail}")
+        }
+        let examples = self
+            .links
+            .keys()
+            .take(3)
+            .map(|name| short(format!("{name:?}"), 48))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rest = self.links.len().saturating_sub(3);
+        let examples = if rest == 0 {
+            examples
+        } else {
+            format!("{examples}, and {rest} more")
+        };
+        format!(
+            "Register {} existing ZIP symlinks as managed?\nClient: {}\nStorage: {}\nExamples: {}.\nThis changes only the manifest. Confirm only if you recognize the old deployment. Press Apply again to change active links; source ZIPs and profiles stay unchanged.",
+            self.links.len(),
+            short(format!("{:?}", self.target), 96),
+            short(format!("{:?}", self.storage), 96),
+            examples
+        )
+    }
+}
+
+fn directory_identity(path: &Path) -> Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).map_err(err)?;
+    // SAFETY: geteuid has no arguments.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "Migration requires private user-owned Storage and Client: {}",
+            path.display()
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+// The old 0.3.x deployer used canonical absolute paths and same-named ZIP links.
+// Mere existence, file size, and symlink resolution through an alias do not establish ownership.
+fn inspect_legacy(storage: &Path, target: &Path) -> Result<Option<LegacyPlan>> {
+    let uid = unsafe { libc::geteuid() };
+    let mut links = BTreeMap::new();
+    let mut blocked = None;
+    for (index, item) in fs::read_dir(target).map_err(err)?.enumerate() {
+        if index >= 100_000 {
+            return Err("Client entry limit exceeded; review and migrate manually".into());
+        }
+        let item = item.map_err(err)?;
+        let file_name = item.file_name();
+        let path = item.path();
+        let meta = item.file_type().map_err(err)?;
+        if !file_name.as_bytes().ends_with(b".zip") {
+            if meta.is_symlink() {
+                let raw = fs::read_link(&path).map_err(err)?;
+                let resolved = if raw.is_absolute() {
+                    raw
+                } else {
+                    target.join(raw)
+                };
+                if resolved.starts_with(storage)
+                    || resolved
+                        .canonicalize()
+                        .is_ok_and(|p| p.starts_with(storage))
+                {
+                    blocked.get_or_insert_with(|| format!("non-ZIP storage link {file_name:?}"));
+                }
+            }
+            continue;
+        }
+        let Some(name) = file_name.to_str() else {
+            blocked.get_or_insert_with(|| format!("non-Unicode ZIP name {file_name:?}"));
+            continue;
+        };
+        if validate_name(name).is_err() || !meta.is_symlink() {
+            blocked.get_or_insert_with(|| format!("not a legacy ZIP symlink: {file_name:?}"));
+            continue;
+        }
+        let destination = storage.join(name);
+        // Compare raw link bytes, never canonicalize an unfamiliar destination into ownership.
+        if fs::read_link(&path).map_err(err)?.as_os_str() != destination.as_os_str() {
+            blocked
+                .get_or_insert_with(|| format!("relative or foreign ZIP symlink: {file_name:?}"));
+            continue;
+        }
+        let link_meta = fs::symlink_metadata(&path).map_err(err)?;
+        if !link_meta.file_type().is_symlink() || link_meta.uid() != uid {
+            blocked
+                .get_or_insert_with(|| format!("ZIP link not owned by this user: {file_name:?}"));
+            continue;
+        }
+        let source_meta = match fs::symlink_metadata(&destination) {
+            Ok(meta)
+                if meta.is_file()
+                    && (meta.uid() == uid || meta.uid() == 0)
+                    && meta.mode() & 0o022 == 0 =>
+            {
+                meta
+            }
+            _ => {
+                blocked.get_or_insert_with(|| {
+                    format!("missing, linked, or unsafe source for {file_name:?}")
+                });
+                continue;
+            }
+        };
+        let source_stamp = FileStamp::from_metadata(&source_meta).map_err(err)?;
+        let link_id = (
+            link_meta.dev(),
+            link_meta.ino(),
+            link_meta.ctime(),
+            link_meta.ctime_nsec(),
+        );
+        if links.len() >= 4096 {
+            return Err("Legacy ZIP link limit exceeded; review and migrate manually".into());
+        }
+        links.insert(
+            name.to_owned(),
+            LegacyLink {
+                destination,
+                link_id,
+                source_stamp,
+            },
+        );
+    }
+    if links.is_empty() {
+        return Ok(None);
+    }
+    if let Some(reason) = blocked {
+        return Err(format!("Legacy migration refused: {reason}. Back up and review Client without touching Storage."));
+    }
+    files::check_trusted_directory_tree(storage)?;
+    files::check_trusted_directory_tree(target)?;
+    let plan = LegacyPlan {
+        storage: storage.to_owned(),
+        target: target.to_owned(),
+        storage_id: directory_identity(storage)?,
+        target_id: directory_identity(target)?,
+        links,
+    };
+    Ok(Some(plan))
+}
+
+pub(crate) fn plan_legacy_migration(storage: &Path, target: &Path) -> Result<Option<LegacyPlan>> {
+    let (canonical_storage, canonical_target) = roots(storage, target)?;
+    if entry(&canonical_target.join(MANIFEST))?.is_some()
+        || entry(&canonical_target.join(LOCK))?.is_some()
+    {
+        return Ok(None);
+    }
+    let plan = inspect_legacy(&canonical_storage, &canonical_target)?;
+    if plan.is_some() {
+        // Reject aliases/detours in configured paths before offering migration.
+        files::check_trusted_directory_tree(storage)?;
+        files::check_trusted_directory_tree(target)?;
+        if storage != canonical_storage || target != canonical_target {
+            return Err(
+                "Select canonical absolute Storage and Client paths before migration".into(),
+            );
+        }
+    }
+    Ok(plan)
+}
+
+// Publish only the agreed manifest. This does not add or remove any Client link.
+pub(crate) fn migrate_legacy(
+    storage: &Path,
+    target: &Path,
+    approved: &LegacyPlan,
+) -> Result<usize> {
+    let (canonical_storage, canonical_target) = roots(storage, target)?;
+    if storage != canonical_storage
+        || target != canonical_target
+        || approved.storage != canonical_storage
+        || approved.target != canonical_target
+    {
+        return Err("Migration paths changed; review again".into());
+    }
+    files::check_trusted_directory_tree(storage)?;
+    files::check_trusted_directory_tree(target)?;
+    if directory_identity(storage)? != approved.storage_id
+        || directory_identity(target)? != approved.target_id
+    {
+        return Err("Migration directory changed; review again".into());
+    }
+    locked(target, |lock| {
+        let manifest = target.join(MANIFEST);
+        if entry(&manifest)?.is_some()
+            || inspect_legacy(storage, target)?.as_ref() != Some(approved)
+        {
+            return Err("Legacy deployment changed; review again".into());
+        }
+        let links: Links = approved
+            .links
+            .iter()
+            .map(|(name, link)| (name.clone(), link.destination.clone()))
+            .collect();
+        let bytes = serde_json::to_vec_pretty(&links).map_err(err)?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("Manifest exceeds limit".into());
+        }
+        write_new(&lock.join("before.json"), b"{}")?;
+        write_new(&lock.join("before.present"), b"absent\n")?;
+        write_new(&lock.join("after.json"), &bytes)?;
+        let stage = lock.join("manifest.new");
+        write_new(&stage, &bytes)?;
+        write_new(&lock.join("keep"), b"Pending legacy manifest migration\n")?;
+        sync_dir(lock)?;
+        sync_dir(target)?;
+        if entry(&manifest)?.is_some()
+            || inspect_legacy(storage, target)?.as_ref() != Some(approved)
+        {
+            return Err("Legacy deployment changed during migration; inspect the journal".into());
+        }
+        // Creating a hard link to a private staged file is atomic and cannot overwrite.
+        fs::hard_link(&stage, &manifest).map_err(|e| {
+            format!("Cannot publish legacy manifest without overwriting; inspect the journal: {e}")
+        })?;
+        sync_dir(target).map_err(|e| {
+            format!("Migration manifest published but sync failed; inspect the journal: {e}")
+        })?;
+        sync_dir(lock)?;
+        fs::remove_file(lock.join("keep")).map_err(err)?;
+        Ok(links.len())
+    })
+}
+
 // Read-only preflight. The persisted manifest, not the GUI draft, is the
 // authority for Start. A missing manifest requires an explicit first Apply.
 pub(crate) fn verify_applied(storage: &Path, target: &Path) -> Result<HashSet<String>> {
@@ -197,7 +458,6 @@ pub(crate) fn verify_applied(storage: &Path, target: &Path) -> Result<HashSet<St
     refuse_legacy_links(&target, &storage, &links)?;
     // BeamMP enumerates Client independently, including regular files and
     // links outside Storage. Preserve foreign entries but refuse to serve them.
-    use std::os::unix::ffi::OsStrExt;
     for entry in fs::read_dir(&target).map_err(err)? {
         let name = entry.map_err(err)?.file_name();
         if name.as_bytes().ends_with(b".zip")
@@ -236,7 +496,9 @@ fn apply_inner(
         }
         for name in new.keys() {
             if !old.contains_key(name) && entry(&target.join(name))?.is_some() {
-                return Err(format!("Unmanaged target entry blocks deployment: {name}"));
+                return Err(format!(
+                    "Unmanaged target entry blocks deployment: {name}. This entry is not managed; review Client or back it up outside Client. Storage archives are unchanged."
+                ));
             }
         }
         refuse_legacy_links(&target, &storage, &old)?;
@@ -523,5 +785,246 @@ mod tests {
         assert!(entry(&t.join("b.zip")).unwrap().is_none());
         assert!(t.join(LOCK).join("keep").is_file());
         assert!(t.join(LOCK).join("after.json").is_file());
+    }
+    #[test]
+    fn explicit_legacy_registration_preserves_links_until_normal_apply() {
+        let (_tmp, s, t) = dirs();
+        for name in ["a.zip", "b.zip", "c.zip"] {
+            fs::write(s.join(name), name.as_bytes()).unwrap();
+        }
+        symlink(s.join("a.zip"), t.join("a.zip")).unwrap();
+        symlink(s.join("b.zip"), t.join("b.zip")).unwrap();
+        let a_inode = fs::symlink_metadata(t.join("a.zip")).unwrap().ino();
+        let b_inode = fs::symlink_metadata(t.join("b.zip")).unwrap().ino();
+        let selected = names(&["b.zip", "c.zip"]);
+        let expected = selected
+            .iter()
+            .map(|name| (name.clone(), FileStamp::at(&s.join(name)).unwrap()))
+            .collect();
+        let fake_server = s.join("not-a-server");
+        // The same backend entry point used by the application must still refuse
+        // the unconfirmed/unmanaged legacy layout.
+        let err = super::super::apply(&s, &t, &selected, &fake_server, &expected).unwrap_err();
+        assert!(err.contains("Unmanaged target entry blocks deployment"));
+        assert!(verify_applied(&s, &t).is_err());
+        let plan = plan_legacy_migration(&s, &t).unwrap().unwrap();
+        assert_eq!(plan.links.len(), 2);
+        assert!(!t.join(MANIFEST).exists());
+        assert!(!t.join(LOCK).exists());
+        assert_eq!(
+            super::super::migrate_legacy(&s, &t, &fake_server, &plan).unwrap(),
+            2
+        );
+        assert_eq!(verify_applied(&s, &t).unwrap(), names(&["a.zip", "b.zip"]));
+        assert_eq!(
+            fs::symlink_metadata(t.join("a.zip")).unwrap().ino(),
+            a_inode
+        );
+        assert_eq!(
+            fs::symlink_metadata(t.join("b.zip")).unwrap().ino(),
+            b_inode
+        );
+        assert!(!t.join("c.zip").exists());
+        assert!(plan_legacy_migration(&s, &t).unwrap().is_none());
+        // Apply is a distinct operation and uses the original deployment path.
+        assert_eq!(
+            super::super::apply(&s, &t, &selected, &fake_server, &expected).unwrap(),
+            2
+        );
+        assert_eq!(verify_applied(&s, &t).unwrap(), selected);
+        assert!(entry(&t.join("a.zip")).unwrap().is_none());
+        assert_eq!(
+            fs::symlink_metadata(t.join("b.zip")).unwrap().ino(),
+            b_inode
+        );
+        assert_eq!(fs::read_link(t.join("c.zip")).unwrap(), s.join("c.zip"));
+        assert!(!t.join(LOCK).exists());
+        for name in ["a.zip", "b.zip", "c.zip"] {
+            assert_eq!(fs::read(s.join(name)).unwrap(), name.as_bytes());
+        }
+    }
+
+    #[test]
+    fn mixed_legacy_layouts_are_never_migrated() {
+        for kind in [
+            "regular",
+            "external",
+            "relative",
+            "wrong-name",
+            "dangling",
+            "source-link",
+            "directory",
+            "nonzip",
+        ] {
+            let (_tmp, s, t) = dirs();
+            fs::write(s.join("a.zip"), b"original").unwrap();
+            symlink(s.join("a.zip"), t.join("a.zip")).unwrap();
+            let blocked = if kind == "nonzip" {
+                t.join("manual")
+            } else {
+                t.join("b.zip")
+            };
+            match kind {
+                "regular" => fs::write(&blocked, b"foreign").unwrap(),
+                "external" => {
+                    let other = s.parent().unwrap().join("other.zip");
+                    fs::write(&other, b"foreign").unwrap();
+                    symlink(other, &blocked).unwrap();
+                }
+                "relative" => {
+                    fs::write(s.join("b.zip"), b"keep").unwrap();
+                    symlink("../storage/b.zip", &blocked).unwrap();
+                }
+                "wrong-name" | "nonzip" => symlink(s.join("a.zip"), &blocked).unwrap(),
+                "dangling" => symlink(s.join("b.zip"), &blocked).unwrap(),
+                "source-link" => {
+                    symlink(s.join("a.zip"), s.join("b.zip")).unwrap();
+                    symlink(s.join("b.zip"), &blocked).unwrap();
+                }
+                "directory" => fs::create_dir(&blocked).unwrap(),
+                _ => unreachable!(),
+            }
+            let blocked_meta = fs::symlink_metadata(&blocked).unwrap();
+            assert!(plan_legacy_migration(&s, &t).is_err(), "{kind}");
+            assert!(apply(&s, &t, &names(&["a.zip"])).is_err());
+            assert!(!t.join(MANIFEST).exists(), "{kind}");
+            assert!(!t.join(LOCK).exists(), "{kind}");
+            assert_eq!(
+                fs::symlink_metadata(&blocked).unwrap().ino(),
+                blocked_meta.ino()
+            );
+            assert_eq!(fs::read(s.join("a.zip")).unwrap(), b"original");
+            assert_eq!(fs::read_link(t.join("a.zip")).unwrap(), s.join("a.zip"));
+        }
+    }
+
+    #[test]
+    fn lone_unmanaged_collision_is_never_adopted() {
+        for kind in ["regular", "foreign", "dangling", "relative"] {
+            let (_tmp, s, t) = dirs();
+            fs::write(s.join("a.zip"), b"source").unwrap();
+            let p = t.join("a.zip");
+            match kind {
+                "regular" => fs::write(&p, b"foreign").unwrap(),
+                "foreign" => {
+                    fs::write(s.join("b.zip"), b"source b").unwrap();
+                    symlink(s.join("b.zip"), &p).unwrap();
+                }
+                "dangling" => symlink(s.join("missing.zip"), &p).unwrap(),
+                "relative" => symlink("../storage/a.zip", &p).unwrap(),
+                _ => unreachable!(),
+            }
+            let before = fs::symlink_metadata(&p).unwrap();
+            assert!(plan_legacy_migration(&s, &t).unwrap().is_none(), "{kind}");
+            assert!(apply(&s, &t, &names(&["a.zip"])).is_err(), "{kind}");
+            assert!(verify_applied(&s, &t).is_err());
+            assert_eq!(fs::symlink_metadata(&p).unwrap().ino(), before.ino());
+            assert_eq!(fs::read(s.join("a.zip")).unwrap(), b"source");
+            assert!(!t.join(MANIFEST).exists());
+        }
+    }
+
+    #[test]
+    fn stale_approval_manifest_or_pending_transaction_never_overwrite() {
+        for change in [
+            "source",
+            "link",
+            "extra-link",
+            "manifest",
+            "pending",
+            "root",
+        ] {
+            let (_tmp, s, t) = dirs();
+            fs::write(s.join("a.zip"), b"original").unwrap();
+            symlink(s.join("a.zip"), t.join("a.zip")).unwrap();
+            let approved = plan_legacy_migration(&s, &t).unwrap().unwrap();
+            match change {
+                "source" => {
+                    fs::write(s.join("replacement"), b"original").unwrap();
+                    fs::rename(s.join("replacement"), s.join("a.zip")).unwrap();
+                }
+                "link" => {
+                    symlink(s.join("a.zip"), t.join("replacement")).unwrap();
+                    fs::rename(t.join("replacement"), t.join("a.zip")).unwrap();
+                }
+                "extra-link" => {
+                    fs::write(s.join("b.zip"), b"b").unwrap();
+                    symlink(s.join("b.zip"), t.join("b.zip")).unwrap();
+                }
+                "manifest" => fs::write(t.join(MANIFEST), b"foreign manifest").unwrap(),
+                "pending" => fs::create_dir(t.join(LOCK)).unwrap(),
+                "root" => {
+                    fs::rename(&t, t.with_file_name("old-target")).unwrap();
+                    fs::create_dir(&t).unwrap();
+                    symlink(s.join("a.zip"), t.join("a.zip")).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = fs::symlink_metadata(t.join("a.zip")).unwrap().ino();
+            if matches!(change, "manifest" | "pending") {
+                assert!(plan_legacy_migration(&s, &t).unwrap().is_none());
+            }
+            assert!(migrate_legacy(&s, &t, &approved).is_err(), "{change}");
+            assert_eq!(fs::symlink_metadata(t.join("a.zip")).unwrap().ino(), before);
+            assert_eq!(fs::read(s.join("a.zip")).unwrap(), b"original");
+            if change == "manifest" {
+                assert_eq!(fs::read(t.join(MANIFEST)).unwrap(), b"foreign manifest");
+            } else {
+                assert!(!t.join(MANIFEST).exists(), "{change}");
+            }
+            assert_eq!(t.join(LOCK).exists(), change == "pending", "{change}");
+        }
+    }
+
+    #[test]
+    fn manifest_presence_never_silently_imports_an_additional_link() {
+        let (_tmp, s, t) = dirs();
+        for name in ["a.zip", "b.zip"] {
+            fs::write(s.join(name), name.as_bytes()).unwrap();
+        }
+        apply(&s, &t, &names(&["a.zip"])).unwrap();
+        let before = fs::read(t.join(MANIFEST)).unwrap();
+        symlink(s.join("b.zip"), t.join("b.zip")).unwrap();
+        assert!(plan_legacy_migration(&s, &t).unwrap().is_none());
+        assert!(apply(&s, &t, &names(&["b.zip"])).is_err());
+        assert!(verify_applied(&s, &t).is_err());
+        assert_eq!(fs::read(t.join(MANIFEST)).unwrap(), before);
+        assert!(t.join("a.zip").is_symlink() && t.join("b.zip").is_symlink());
+    }
+    #[test]
+    fn clean_client_and_invalid_pending_marker_never_prompt_for_migration() {
+        let (_tmp, s, t) = dirs();
+        fs::write(s.join("a.zip"), b"a").unwrap();
+        assert!(plan_legacy_migration(&s, &t).unwrap().is_none());
+        assert!(!t.join(MANIFEST).exists());
+        assert!(!t.join(LOCK).exists());
+        symlink(s.join("a.zip"), t.join("a.zip")).unwrap();
+        let approved = plan_legacy_migration(&s, &t).unwrap().unwrap();
+        fs::write(t.join(LOCK), b"unrecognized pending marker").unwrap();
+        assert!(plan_legacy_migration(&s, &t).unwrap().is_none());
+        assert!(migrate_legacy(&s, &t, &approved).is_err());
+        assert!(apply(&s, &t, &names(&["a.zip"])).is_err());
+        assert_eq!(
+            fs::read(t.join(LOCK)).unwrap(),
+            b"unrecognized pending marker"
+        );
+        assert!(!t.join(MANIFEST).exists());
+        assert_eq!(fs::read_link(t.join("a.zip")).unwrap(), s.join("a.zip"));
+    }
+
+    #[test]
+    fn migration_confirmation_bounds_long_archive_names() {
+        let (_tmp, s, t) = dirs();
+        for i in 0..3 {
+            let name = format!("{i}-{}.zip", "界".repeat(75));
+            fs::write(s.join(&name), b"original").unwrap();
+            symlink(s.join(&name), t.join(&name)).unwrap();
+        }
+        let plan = plan_legacy_migration(&s, &t).unwrap().unwrap();
+        let msg = plan.confirmation();
+        assert!(msg.chars().count() < 650);
+        assert!(msg.contains("Register 3"));
+        assert!(msg.contains("Press Apply again"));
+        assert!(msg.contains("…"));
     }
 }

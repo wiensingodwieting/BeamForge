@@ -1,6 +1,6 @@
 //! Slint event wiring and application lifecycle.
 use crate::{
-    app::{sanitize_profile_name, AppState},
+    app::{sanitize_profile_name, AppState, ApplyOutcome},
     config::{self, load_server_config_toml, save_server_config_toml},
     filesystem, platform, profiles, AppWindow, MapItem,
 };
@@ -23,6 +23,8 @@ enum Intent {
     Load(slint::SharedString),
     Archive(slint::SharedString),
     ForceStop,
+    #[cfg(target_os = "linux")]
+    MigrateLegacy(filesystem::deployment::LegacyPlan),
 }
 #[derive(Default)]
 struct Confirmation {
@@ -45,6 +47,8 @@ impl Confirmation {
             Intent::Load(name) => ("Unsaved mod selection", format!("Load profile '{name}' and discard the unsaved selection?"), "Discard and load"),
             Intent::Archive(name) => ("Archive profile", format!("Archive '{name}'? Its saved file will be backed up. Unsaved selection changes will be discarded; deployed mods will not change."), "Archive"),
             Intent::ForceStop => ("Force stop server", "Force stop the managed server now? Unsaved server state may be lost.".into(), "Force stop"),
+            #[cfg(target_os = "linux")]
+            Intent::MigrateLegacy(plan) => ("Migrate existing deployment", plan.confirmation(), "Register links"),
         };
         self.pending.replace(Some(intent));
         ui.set_confirm_message(details.into());
@@ -150,6 +154,8 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
     {
         let confirmation = confirmation.clone();
         let weak = ui.as_weak();
+        #[cfg(target_os = "linux")]
+        let state = state.clone();
         ui.on_resolve_confirmation(move |yes| {
             let intent = confirmation.pending.take();
             let Some(ui) = weak.upgrade() else { return };
@@ -163,6 +169,15 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
                     Intent::Load(name) => ui.invoke_select_preset(name),
                     Intent::Archive(name) => ui.invoke_delete_preset_by_name(name),
                     Intent::ForceStop => ui.invoke_toggle_server(2),
+                    #[cfg(target_os = "linux")]
+                    Intent::MigrateLegacy(plan) => {
+                        match state.borrow_mut().start_legacy_migration(plan) {
+                            Ok(()) => ui.set_applying(true),
+                            Err(e) => {
+                                show_toast(&weak, format!("Cannot migrate legacy links: {e}"), true)
+                            }
+                        }
+                    }
                 }
                 confirmation.approved.take();
             }
@@ -238,7 +253,9 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
                     if let Some(result) = applied {
                         ui.set_applying(false);
                         match result {
-                            Ok((count, profile)) => show_toast(&ui_weak, format!("Applied {count} archives from '{profile}' at Apply; later edits not deployed"), false),
+                            Ok(ApplyOutcome::Applied(count, profile)) => show_toast(&ui_weak, format!("Applied {count} archives from '{profile}' at Apply; later edits not deployed"), false),
+                            #[cfg(target_os = "linux")]
+                            Ok(ApplyOutcome::LegacyMigrated(count)) => show_toast(&ui_weak, format!("Registered {count} existing links. Press Apply again to deploy your selected mods; source archives and profiles are unchanged."), false),
                             Err(e) => show_toast(&ui_weak, format!("Apply error: {e}"), true),
                         }
                     }
@@ -626,6 +643,8 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
     {
         let state = state.clone();
         let ui_weak = ui.as_weak();
+        #[cfg(target_os = "linux")]
+        let confirmation = confirmation.clone();
         ui.on_apply_mods(move || {
             let mut st = state.borrow_mut();
             if st.profile_load_failed {
@@ -635,6 +654,19 @@ pub(crate) fn run(data_dir: &Path) -> Result<(), slint::PlatformError> {
                     true,
                 );
                 return;
+            }
+            #[cfg(target_os = "linux")]
+            match st.legacy_migration_plan() {
+                Ok(Some(plan)) => {
+                    drop(st);
+                    confirmation.allows(&ui_weak, Intent::MigrateLegacy(plan));
+                    return;
+                }
+                Ok(None) => (),
+                Err(e) => {
+                    show_toast(&ui_weak, format!("Cannot apply mods: {e}"), true);
+                    return;
+                }
             }
             match st.start_apply() {
                 Ok(()) => {

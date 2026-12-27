@@ -25,7 +25,17 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
 #[path = "deployment_linux.rs"]
 mod linux;
 #[cfg(target_os = "linux")]
-pub(crate) use linux::{delete_archive, verify_applied};
+pub(crate) use linux::{delete_archive, plan_legacy_migration, verify_applied, LegacyPlan};
+#[cfg(target_os = "linux")]
+pub(crate) fn migrate_legacy(
+    storage: &std::path::Path,
+    target: &std::path::Path,
+    server_bin: &std::path::Path,
+    approved: &LegacyPlan,
+) -> Result<usize, String> {
+    crate::platform::ensure_no_external_server(server_bin)?;
+    linux::migrate_legacy(storage, target, approved)
+}
 #[cfg(target_os = "linux")]
 pub(crate) fn apply(
     storage: &std::path::Path,

@@ -221,7 +221,13 @@ const VANILLA_MAPS: &[(&str, &str, &str, &[u8])] = &[
 
 type ConflictJob = (Arc<Index>, HashSet<String>);
 type ConflictResult = Overlaps;
-type ApplyResult = Result<(usize, String), String>;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApplyOutcome {
+    Applied(usize, String),
+    #[cfg(target_os = "linux")]
+    LegacyMigrated(usize),
+}
+type ApplyResult = Result<ApplyOutcome, String>;
 
 pub(crate) struct AppState {
     pub(crate) config: Config,
@@ -960,6 +966,43 @@ impl AppState {
         self.apply_worker.is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn legacy_migration_plan(
+        &self,
+    ) -> Result<Option<filesystem::deployment::LegacyPlan>, String> {
+        self.ensure_server_idle()?;
+        self.ensure_catalog_ready()?;
+        filesystem::deployment::plan_legacy_migration(
+            Path::new(&self.config.storage_path),
+            Path::new(&self.config.target_path),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn start_legacy_migration(
+        &mut self,
+        approved: filesystem::deployment::LegacyPlan,
+    ) -> Result<(), String> {
+        self.ensure_server_idle()?;
+        self.ensure_catalog_ready()?;
+        let config = self.config.clone();
+        self.apply_worker = Some(
+            std::thread::Builder::new()
+                .name("beamforge-migrate".into())
+                .spawn(move || {
+                    filesystem::deployment::migrate_legacy(
+                        Path::new(&config.storage_path),
+                        Path::new(&config.target_path),
+                        Path::new(&config.server_bin_path),
+                        &approved,
+                    )
+                    .map(ApplyOutcome::LegacyMigrated)
+                })
+                .map_err(|e| format!("Cannot start migration worker: {e}"))?,
+        );
+        Ok(())
+    }
+
     pub(crate) fn start_apply(&mut self) -> Result<(), String> {
         self.ensure_server_idle()?;
         self.ensure_catalog_ready()?;
@@ -999,7 +1042,7 @@ impl AppState {
                         Path::new(&config.server_bin_path),
                         &expected,
                     )
-                    .map(|count| (count, profile))
+                    .map(|count| ApplyOutcome::Applied(count, profile))
                 })
                 .map_err(|e| format!("Cannot start deployment worker: {e}"))?,
         );
@@ -1350,6 +1393,72 @@ mod tests {
         assert!(next_preview_job(&priority, &mut order, &mut jobs).is_none());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn migration_worker_registers_legacy_links_before_separate_apply() {
+        use std::os::unix::fs::symlink;
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        let target = root.path().join("Client");
+        let profiles = root.path().join(PROFILES_DIR);
+        for dir in [&storage, &target, &profiles] {
+            fs::create_dir(dir).unwrap();
+        }
+        let archive = mods::archive::fixtures::VALID_PREVIEW;
+        for name in ["old.zip", "selected.zip"] {
+            fs::write(storage.join(name), archive).unwrap();
+            symlink(storage.join(name), target.join(name)).unwrap();
+        }
+        let config = Config {
+            storage_path: storage.to_str().unwrap().into(),
+            target_path: target.to_str().unwrap().into(),
+            server_bin_path: root.path().join("fixture-server").to_str().unwrap().into(),
+        };
+        let config_bytes = serde_json::to_vec(&config).unwrap();
+        fs::write(root.path().join(CONFIG_FILE), &config_bytes).unwrap();
+        let profile = profiles.join("track.json");
+        let profile_bytes = br#"["selected.zip"]"#;
+        fs::write(&profile, profile_bytes).unwrap();
+
+        let mut app = AppState::new(root.path(), None);
+        app.load_preset("track").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.catalog_ready || !app.conflicts_ready {
+            assert!(Instant::now() < deadline, "{}", app.catalog_status);
+            app.poll_catalog();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let approved = app.legacy_migration_plan().unwrap().unwrap();
+        assert!(target.join("old.zip").is_symlink());
+        assert!(!target.join(".beamforge-managed.json").exists());
+
+        app.start_legacy_migration(approved).unwrap();
+        assert_eq!(
+            app.finish_apply().unwrap().unwrap(),
+            ApplyOutcome::LegacyMigrated(2)
+        );
+        assert!(target.join("old.zip").is_symlink());
+        assert!(target.join("selected.zip").is_symlink());
+        assert!(app.legacy_migration_plan().unwrap().is_none());
+        assert_eq!(fs::read(&profile).unwrap(), profile_bytes);
+
+        app.start_apply().unwrap();
+        assert_eq!(
+            app.finish_apply().unwrap().unwrap(),
+            ApplyOutcome::Applied(1, "track".into())
+        );
+        assert!(!target.join("old.zip").is_symlink());
+        assert!(target.join("selected.zip").is_symlink());
+        assert_eq!(fs::read(storage.join("old.zip")).unwrap(), archive);
+        assert_eq!(fs::read(storage.join("selected.zip")).unwrap(), archive);
+        assert_eq!(fs::read(&profile).unwrap(), profile_bytes);
+        assert_eq!(
+            fs::read(root.path().join(CONFIG_FILE)).unwrap(),
+            config_bytes
+        );
+    }
+
     #[test]
     fn deployment_worker_blocks_path_changes_and_preserves_snapshot_result() {
         let root = tempfile::tempdir().unwrap();
@@ -1357,7 +1466,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         app.apply_worker = Some(std::thread::spawn(move || {
             rx.recv().unwrap();
-            Ok((2, "track".into()))
+            Ok(ApplyOutcome::Applied(2, "track".into()))
         }));
         assert!(app.is_applying());
         assert!(app.poll_apply().is_none());
@@ -1365,7 +1474,10 @@ mod tests {
         assert!(app.ensure_server_idle().is_err());
         assert!(!root.path().join(CONFIG_FILE).exists());
         tx.send(()).unwrap();
-        assert_eq!(app.finish_apply().unwrap().unwrap(), (2, "track".into()));
+        assert_eq!(
+            app.finish_apply().unwrap().unwrap(),
+            ApplyOutcome::Applied(2, "track".into())
+        );
         assert!(!app.is_applying());
     }
 
