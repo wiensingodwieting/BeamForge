@@ -2,7 +2,7 @@ name: Linux checks
 
 on:
   push:
-    branches: [main, rewrite/v0.4.0, improve/windows-support]
+    branches: [main, rewrite/v0.4.0, improve/windows-support, "release/0.4.0-candidate"]
   pull_request:
     branches: [main]
   workflow_dispatch:

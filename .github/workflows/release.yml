@@ -2,6 +2,8 @@ name: Linux release candidate
 
 on:
   push:
+    branches:
+      - 'release/0.4.0-candidate'
     tags:
       - 'v*'
   workflow_dispatch:
@@ -26,6 +28,8 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             [[ "$GITHUB_REF_NAME" == "v$version" ]]
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_TYPE" == branch && "$GITHUB_REF_NAME" == "release/${version}-candidate" ]]
           elif [[ "$GITHUB_EVENT_NAME" != workflow_dispatch ]]; then
             exit 1
           fi
