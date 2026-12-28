@@ -35,7 +35,7 @@ install -m644 -- ui/icons/*.svg ui/icons/beamforge.png "$dir/ui/icons/"
 install -m644 -- ui/fonts/*.ttf "$dir/ui/fonts/"
 install -m644 -- profiles/.gitkeep "$dir/profiles/"
 install -m644 -- screenshots/preview.png "$dir/screenshots/"
-install -m644 -- docs/RECOVERY.md docs/ARCHIVE-CHECKS.md docs/SERVER-LIFECYCLE.md docs/RELEASE.md "$dir/docs/"
+install -m644 -- docs/RECOVERY.md docs/ARCHIVE-CHECKS.md docs/SERVER-LIFECYCLE.md docs/RELEASE.md docs/PLATFORMS.md "$dir/docs/"
 install -m644 -- aur/README.md "$dir/aur/"
 # Explicit allowlist: no configs, actual profiles, logs, caches or secret keys.
 tar -C "$stage" -czf "$out/$name.tar.gz" -- "$name"

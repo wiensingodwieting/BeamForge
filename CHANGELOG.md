@@ -9,11 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Modular backend, bounded archive inspection and optional payload integrity checks.
 - Owned deployment manifests, rollback and profile recovery; archive deletion disabled.
+- Explicit registration of matching legacy Linux deployment links on first Apply; a second Apply deploys the selected draft.
 - Explicit Save, Apply and Start; graceful server shutdown with manual force stop.
 - Hybrid mod catalog, background previews, bounded cache and metadata.
 - Portable launcher without automatic Cargo builds; checksummed release candidates.
 - Linux release pending manual compatibility, security and recovery validation.
-- Windows and AUR are not supported release targets in 0.4.0.
+- Native Windows candidate builds and automated tests are available; real BeamMP verification is still required. AUR remains withdrawn.
 
 ## [0.3.0] — 2026-11-14
 

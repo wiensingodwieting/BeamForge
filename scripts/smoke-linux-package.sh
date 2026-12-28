@@ -32,6 +32,8 @@ if "$dir/run.sh" --check-archive "$work/bad.zip" > "$work/rejected" 2>&1; then e
 grep -F "Archive rejected:" "$work/rejected"
 if "$dir/run.sh" --version extra; then echo "Unexpected argument accepted" >&2; exit 1; else [[ $? == 1 ]]; fi
 [[ ! -e "$dir/config.json" && ! -e "$work/config.json" ]]
+# Every bundled README reference to its platform notes must resolve.
+[[ -f "$dir/docs/PLATFORMS.md" ]]
 [[ $(find "$dir/profiles" -mindepth 1 -maxdepth 1 -printf '%f\n') == .gitkeep ]]
 "$dir/install-desktop.sh"
 entry="$XDG_DATA_HOME/applications/beamforge.desktop"

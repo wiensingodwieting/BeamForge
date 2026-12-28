@@ -35,8 +35,14 @@ server configuration and all profile/deployment data separately. Do not use
 hard links or symlinks as backups. Extract the new package into a new writable
 user-owned directory. Copy the old config and profile files into the new
 installation only after inspecting them; preserve backups. Verify Storage,
-Target and server paths before applying anything. Old untracked deployment
-links require manual migration as described in [RECOVERY.md](RECOVERY.md).
+Target and server paths before applying anything. On Linux, the first Apply can offer **Register links** for the exact old
+0.3.x layout: absolute, same-name Storage ZIP links in Client, with no
+manifest or pending transaction. Confirm only after recognizing the deployment;
+registration does not change the current link targets, source ZIPs, profile or
+selected draft. Review the result, then use a second Apply to deploy the draft.
+Unrecognized or mixed layouts are deliberately blocked and require review
+according to [RECOVERY.md](RECOVERY.md). Never delete unfamiliar entries or
+bypass the safety check.
 Test on copies before changing a real server. Keep the old installation and
 backup until verified. Do not copy a stale deployment journal into a new
 configuration without reviewing recovery instructions.

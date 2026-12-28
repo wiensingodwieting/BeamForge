@@ -3,14 +3,16 @@
 A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 <p align="center">
-  <img src="screenshots/preview.png" alt="BeamForge UI" width="100%" />
+  <img src="screenshots/preview.png" alt="BeamForge UI with a disposable example catalog" width="100%" />
 </p>
+
+The preview is rendered by the actual BeamForge UI using an isolated demo catalog and profiles.
 
 ## Features
 
 - **Mod Profiles**: Create, save, and switch mod presets (drift, rally, race, vanilla) in one click.
 - **Car & Map Previews**: Shows preview pictures for vehicles and maps directly in the list, loaded smoothly in the background.
-- **Conflict Detector**: Alerts you if active mods overwrite each other (e.g. duplicate versions of the same car or map) to prevent crashes.
+- **Resource Overlaps & Duplicate Candidates**: Flags overlapping resource paths and possible duplicate mods for review. A warning is not proof of incompatibility or byte-identical archives.
 - **Mod Management**: Instant search, category filters (Cars, Maps, Wheels, Other), and opening mod files in your file manager.
 - **Live Server Console**: Start/stop your BeamMP server and enter console commands directly from the UI.
 - **Visual Config Editor**: Easily edit `ServerConfig.toml` (name, max players, port, auth key) and select maps with visual previews.
@@ -19,7 +21,7 @@ A fast and lightweight mod and profile manager for BeamMP dedicated servers.
 
 1. **Storage**: Central folder with all your downloaded `.zip` mods.
 2. **Server Target**: Folder where the BeamMP server serves mods to players.
-3. Select or create a profile, then use **Apply mods** to deploy the draft. The save icon saves only the selected profile, separately from Apply.
+3. Select or create a profile, then use **Apply mods** to deploy the draft. The save icon saves only the selected profile, separately from Apply. When upgrading a recognized old Linux deployment, the first Apply may offer **Register links**; review and confirm only familiar links, then Apply again to deploy the draft. See [legacy migration](docs/RECOVERY.md#explicit-migration-of-legacy-linux-links).
 4. **Start applied** starts the last applied deployment from the target manifest, not the current draft. Apply an empty profile once if no mods are wanted. Set Target to `Client` under the configured `General.ResourceFolder` (default `Resources`). Move unmanaged ZIPs out of Target before starting.
 5. Archive deletion in BeamForge is disabled to protect earlier deployments. Profile archiving requires confirmation and retains a backup. See [recovery instructions](docs/RECOVERY.md).
 
@@ -50,8 +52,9 @@ sha256sum -c beamforge-v0.4.0-linux-x86_64.tar.gz.sha256 && tar -xzf beamforge-v
 Stop if the checksum fails. A checksum detects corruption, not replacement of
 both files by an attacker. Keep this directory writable by your own account;
 never launch BeamForge as root. Native graphics and display libraries are
-required. The CI binary is built on Ubuntu 24.04; older glibc distributions,
-NixOS portable compatibility is not assumed. Windows has a separate candidate workflow below.
+required. The candidate CI binary targets Ubuntu 24.04. Older glibc distributions and
+NixOS portable compatibility are not assumed. The extracted archive must still
+pass a native test on a clean supported Linux machine without Rust/Cargo. Windows has a separate candidate workflow below.
 
 ### Building from source
 
@@ -109,7 +112,7 @@ On first run, BeamForge prompts you to set up your directory paths:
 
 1. **Storage**: Directory containing your `.zip` mods.
 2. **Server Target**: Path to `Resources/Client`.
-3. **Server executable**: Select BeamMP itself. Linux also accepts a trusted script must forward all arguments using `exec /path/to/BeamMP-Server "$@"` and preserve the working directory. Save ServerConfig.toml before starting. See [session settings](docs/SERVER-LIFECYCLE.md).
+3. **Server executable**: Select BeamMP itself. Linux also accepts a trusted script that must forward all arguments using `exec /path/to/BeamMP-Server "$@"` and preserve the working directory. Save ServerConfig.toml before starting. See [session settings](docs/SERVER-LIFECYCLE.md).
 
 On Linux, paths are saved in `config.json` and profiles in `profiles/` in
 the existing working directory. On Windows, both live under
